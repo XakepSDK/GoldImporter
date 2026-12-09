@@ -432,3 +432,55 @@ def changelevel_map(
         entities.append({"classname": "trigger_changelevel", "model": "*1", "map": other_map, "landmark": landmark})
         models.append(cube_model(8, 1, centre=landmark_origin))
     return build_bsp(entities, textures, models)
+
+
+# --------------------------------------------------------------------------- decals, sky, sprites
+
+
+def decal_palette(tint: tuple[int, int, int]) -> list[tuple[int, int, int]]:
+    """A decals.wad palette: a grey ramp from white down, the decal's colour last."""
+    return [(255 - i, 255 - i, 255 - i) for i in range(255)] + [tint]
+
+
+def decal_texture(name: str, width: int, height: int, tint=(200, 30, 10)) -> Texture:
+    """A decal whose opacity (its palette index) grows left to right: index = 16 * column
+    + row, top row first, so every texel can be told apart."""
+    indices = bytes(min(16 * x + y, 255) for y in range(height) for x in range(width))
+    return Texture(name, width, height, indices, decal_palette(tint))
+
+
+def build_spr(
+    width: int,
+    height: int,
+    indices: bytes,
+    palette: list[tuple[int, int, int]],
+    sprite_type: int = 2,
+    texture_format: int = 1,
+    frames: int = 1,
+    group: bool = False,
+    origin: tuple[int, int] | None = None,
+    version: int = 2,
+) -> bytes:
+    """A GoldSrc sprite: header, palette, ``frames`` copies of one picture (or one group)."""
+    ox, oy = origin if origin is not None else (-(width // 2), height // 2)
+    header = struct.pack(
+        "<4siiifiiifi", b"IDSP", version, sprite_type, texture_format, 10.0, width, height, frames, 0.0, 0
+    )
+    body = struct.pack("<h", 256) + b"".join(bytes(c) for c in palette)
+    picture = struct.pack("<4i", ox, oy, width, height) + indices
+    if group:
+        body += struct.pack("<ii", 1, frames) + struct.pack(f"<{frames}f", *([0.1] * frames)) + picture * frames
+    else:
+        body += (struct.pack("<i", 0) + picture) * frames
+    return header + body
+
+
+def tga(width: int, height: int, colour_at) -> bytes:
+    """An uncompressed 24-bit TGA, top row first; ``colour_at(x, y)`` gives (r, g, b)."""
+    header = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, width, height, 24, 0x20)
+    pixels = bytearray()
+    for y in range(height):
+        for x in range(width):
+            r, g, b = colour_at(x, y)
+            pixels += bytes((b, g, r))
+    return header + bytes(pixels)

@@ -2,26 +2,28 @@
 # is the goldimporter/ folder, packaged as a Blender extension by tools/build.py.
 [project]
 name = "goldimporter"
-version = "2.0.0"
+version = "2.2.0"
 description = "Blender add-on importing GoldSrc (Half-Life 1) BSP v30 maps"
 license = "GPL-3.0-or-later"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 
 [project.optional-dependencies]
 # bpy from PyPI is Blender as a Python module; its version pins the Python version
-# (bpy 5.x needs Python 3.13, bpy 4.2 needs Python 3.11).
-dev = ["bpy>=4.2", "pytest>=8", "ruff>=0.6"]
+# (bpy 5.3 needs Python 3.13).
+dev = ["bpy>=5.3,<5.4", "pytest>=8", "ruff>=0.6"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Blender 5.3 warns before it removes an API: fail on any such warning.
+filterwarnings = ["error::DeprecationWarning"]
 markers = [
     "original: reads maps of a Half-Life installation (set GOLDSRC_DIR to its Half-Life folder)",
 ]
 
 [tool.ruff]
 line-length = 120
-target-version = "py311"
+target-version = "py313"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

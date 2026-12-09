@@ -17,7 +17,6 @@ GOLDSRC_DIR = os.environ.get("GOLDSRC_DIR", "")
 pytestmark = [
     pytest.mark.original,
     pytest.mark.skipif(not os.path.isdir(GOLDSRC_DIR), reason="set GOLDSRC_DIR to a Half-Life folder"),
-    pytest.mark.filterwarnings("ignore:'Material.use_nodes' is expected to be removed:DeprecationWarning"),
 ]
 
 # Map, and the least number of lights it holds.
@@ -79,9 +78,11 @@ def test_import(blender, relative, min_lights, brush_entities):
     assert elapsed < 10, f"import took {elapsed:.1f} s"
     assert result.missing_textures == []
     assert result.missing_wads == []
+    assert result.missing_models == []
     assert result.lights >= min_lights
     meshes = [o for o in result.collection.all_objects if o.type == "MESH"]
-    assert len(meshes) == result.objects
+    # The world, the models, the sprites and one mesh for all the decals.
+    assert len(meshes) == result.objects + result.models + result.sprites + (1 if result.decals else 0)
     if brush_entities:
         assert result.objects >= len(brush_models)
     else:
@@ -92,3 +93,36 @@ def test_import(blender, relative, min_lights, brush_entities):
     assert {layer.name for layer in world.data.uv_layers} == {"UVMap", "Lightmap"}
     assert not any(m.get("goldimporter_missing") for m in world.data.materials if m)
     assert blender.data.images[f"{result.map_name}_lightmap"].packed_file is not None
+
+
+# Map, and the least numbers of decals and sprites it shows; maps beyond the three above
+# are used when they are in GOLDSRC_DIR.
+SCENERY = [
+    ("cstrike/maps/de_dust2.bsp", 0, 0, "des"),
+    # No sky faces in these two: the scene's world is left alone.
+    ("valve/maps/c1a0.bsp", 0, 1, None),
+    ("valve/maps/c1a1.bsp", 55, 2, None),
+    ("cstrike/maps/cs_assault.bsp", 30, 0, "city1"),
+    ("cstrike/maps/de_aztec.bsp", 2, 76, "doom1"),
+]
+
+
+@pytest.mark.parametrize("relative, decals, sprites, sky", SCENERY, ids=[m.split("/")[-1] for m, *_ in SCENERY])
+def test_decals_sprites_and_sky(blender, relative, decals, sprites, sky):
+    from goldimporter import importer
+
+    path = _path(relative)
+    result = importer.import_bsp(blender.context, path, importer.ImportOptions())
+    assert result.missing_files == []
+    assert result.decals >= decals
+    assert result.sprites >= sprites
+    world = blender.data.objects[f"{result.map_name}_model_0"]
+    if sky is None:
+        assert blender.context.scene.world is None
+    else:
+        assert blender.context.scene.world.name == f"sky_{sky}"
+        assert any(m.get("goldimporter_sky") for m in world.data.materials if m)
+    if decals:
+        mesh = blender.data.objects[f"{result.map_name}_decals"].data
+        assert len(mesh.polygons) >= decals
+        assert {layer.name for layer in mesh.uv_layers} == {"UVMap", "Lightmap"}

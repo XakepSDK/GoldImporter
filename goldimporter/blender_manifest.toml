@@ -1,20 +1,20 @@
 schema_version = "1.0.0"
 
 id = "goldimporter"
-version = "2.0.0"
+version = "2.2.0"
 name = "GoldSrc BSP Importer"
-tagline = "Import Half-Life (GoldSrc) BSP v30 maps with textures, lights and entities"
+tagline = "Import and browse Half-Life (GoldSrc) maps and models"
 maintainer = "XakepSDK"
 type = "add-on"
 website = "https://github.com/XakepSDK/GoldImporter"
 tags = ["Import-Export"]
 
-blender_version_min = "4.2.0"
+blender_version_min = "5.3.0"
 
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-files = "Read BSP maps and WAD texture files from disk"
+files = "Read maps, models, sprites, sky and WAD texture files from disk"
 
 [build]
 paths_exclude_pattern = ["__pycache__/", "*.pyc"]
