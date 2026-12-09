@@ -306,7 +306,26 @@ def _add_camera(location, rotation=(0, 0, 0)):
     camera.location = location
     camera.rotation_euler = rotation
     bpy.context.scene.camera = camera
+    # In the viewport (as these tests evaluate) sprites face the 3D view: put it there too.
+    view = bpy.data.objects.get("GoldSrc View")
+    if view is not None:
+        view.location = location
+        view.rotation_euler = rotation
     return camera
+
+
+def test_sprites_face_the_3d_view_in_the_viewport(game):
+    _game(game, [_sprite("sprites/glow.spr", rendermode="5")])
+    _import(game)
+    bpy = _bpy()
+    sprite = bpy.data.objects["env_sprite"]
+    _add_camera((10, 3, 2), (radians(90), 0, radians(90)))
+    # The view moves above the sprite, looking down; the camera stays.
+    view = bpy.data.objects["GoldSrc View"]
+    view.location = (0, 0, 10)
+    view.rotation_euler = (0, 0, 0)
+    normal, _size = _evaluated_normal(sprite)
+    assert tuple(normal) == pytest.approx((0, 0, 1), abs=1e-5)
 
 
 def test_additive_sprite_faces_the_camera(game):
@@ -399,7 +418,7 @@ def test_no_sprites_without_the_option(game):
     result = _import(game, import_sprites=False, import_point_entities=True)
     bpy = _bpy()
     assert result.sprites == 0 and "test_sprites" not in bpy.data.collections
-    assert bpy.data.objects["env_sprite"].type == "EMPTY"
+    assert bpy.data.objects["env_sprite"].type == "MESH"  # a box, as an entity without a sprite
 
 
 # --------------------------------------------------------------------------- the operator
@@ -417,7 +436,8 @@ def test_operator_options_off(game):
     bpy = _bpy()
     _game(game, [_infodecal("10 20 1"), _sprite("sprites/glow.spr")])
     result = bpy.ops.goldimporter.bsp(
-        filepath=game.map_path, import_decals=False, import_sky=False, import_sprites=False
+        filepath=game.map_path, import_decals=False, import_sky=False, import_sprites=False,
+        import_point_entities=False,
     )
     assert result == {"FINISHED"}
     assert "test_decals" not in bpy.data.objects and "env_sprite" not in bpy.data.objects
@@ -429,3 +449,12 @@ def test_operator_reports_missing_files(game, capfd):
     assert _bpy().ops.goldimporter.bsp(filepath=game.map_path) == {"FINISHED"}
     out = capfd.readouterr()
     assert "test: files not found: sprites/nothere.spr" in out.out + out.err
+
+
+def test_entity_colour_keys_in_order():
+    from goldimporter.scenery import entity_colour
+
+    assert entity_colour({}) == (1.0, 1.0, 1.0)
+    assert entity_colour({"rendercolor": "0 0 0", "_light": "255 128 0 200"}) == pytest.approx((1, 128 / 255, 0))
+    # Three numbers at most 1 are read as 0-1.
+    assert entity_colour({"color": "1 0.5 0"}) == pytest.approx((1, 0.5, 0))

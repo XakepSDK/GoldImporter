@@ -83,6 +83,13 @@ def test_a_sequence_the_model_lacks_leaves_the_reference_pose(crate_path):
     assert (_positions(mesh) / SCALE)[8 + 1] == pytest.approx((8, 8, 16), abs=1e-4)
 
 
+def test_an_entitys_sequence_the_model_lacks_falls_back_to_the_first(crate_path):
+    # As editors show a map's models: an invalid sequence key shows sequence 0.
+    mesh = _library().mesh(crate_path, sequence=5)
+    assert (_positions(mesh) / SCALE)[8 + 1] == pytest.approx((8, -8, 16), abs=1e-4)
+    assert mesh == _library().mesh(crate_path)
+
+
 def test_operator_sequence_option(crate_path):
     bpy = _bpy()
     assert bpy.ops.goldimporter.mdl(filepath=crate_path, sequence=3) == {"FINISHED"}

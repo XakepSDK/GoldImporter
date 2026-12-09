@@ -58,10 +58,17 @@ class EntityClass:
     studio: str | None = None  # model to show; "" means the entity's "model" key
     sprite: str | None = None  # sprite to show; "" means the entity's "model" key
     iconsprite: str | None = None
+    sequence: int | None = None  # the model's sequence an editor shows (the sequence() helper)
+    angled: bool = False  # it has a direction an editor draws as an arrow
 
     @property
     def is_point(self) -> bool:
         return self.kind == "PointClass"
+
+    @property
+    def has_direction(self) -> bool:
+        """Whether editors draw the entity's direction as an arrow: the flags(Angle) helper."""
+        return self.angled
 
     @property
     def is_solid(self) -> bool:
@@ -263,6 +270,9 @@ def _parse_class(parser: _Parser, kind: str) -> tuple[EntityClass, list[Key]]:
     entity_class.name = parser.next().text
     if parser.accept(":"):
         entity_class.description = parser.string()
+        # Some editors' FGDs follow the description with more strings, such as a help link.
+        while parser.accept(":"):
+            parser.string()
     keys: list[Key] = []
     if parser.accept("["):
         while not parser.accept("]"):
@@ -292,6 +302,13 @@ def _apply_helper(entity_class: EntityClass, helper: str, arguments: list[str]) 
         entity_class.sprite = strings[0] if strings else ""
     elif helper == "iconsprite":
         entity_class.iconsprite = strings[0] if strings else ""
+    elif helper == "sequence":
+        numbers = _numbers(joined)
+        if numbers:
+            entity_class.sequence = int(numbers[0])
+    elif helper == "flags":
+        if any(a.strip('"').lower() == "angle" for a in arguments):
+            entity_class.angled = True
 
 
 def _parse_key(parser: _Parser) -> Key:
@@ -323,6 +340,9 @@ def _parse_key(parser: _Parser) -> Key:
             default = False
             if parser.accept(":"):
                 default = parser.value().strip() not in ("", "0")
+            # Some editors' FGDs add a help text to a choice.
+            while parser.accept(":"):
+                parser.value()
             key.choices.append(Choice(value, name, default))
     return key
 
@@ -342,9 +362,10 @@ def _resolve_bases(fgd: Fgd) -> None:
                 continue
             resolve(base, (*seen, name))
             keys.update(base.keys)
-            for helper in ("size", "color", "studio", "sprite", "iconsprite"):
+            for helper in ("size", "color", "studio", "sprite", "iconsprite", "sequence"):
                 if getattr(entity_class, helper) is None and getattr(base, helper) is not None:
                     setattr(entity_class, helper, getattr(base, helper))
+            entity_class.angled = entity_class.angled or base.angled
         keys.update(entity_class.keys)
         entity_class.keys = keys
         resolved.add(name)

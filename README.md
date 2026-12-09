@@ -35,10 +35,18 @@ by Andrew Palmer.*
 - Lines up maps of a campaign at their level changes (matching `info_landmark`s).
 - Import several maps at once, or drag a `.bsp` file onto the 3D viewport.
 
+## Maps panel
+The 3D view's sidebar (press N), **GoldSrc** tab, lists every map of your Half-Life folder,
+from all its mods, with a search box: click the import button beside a map, no file browser
+needed. The folder is found by itself in a default Steam install or from a map imported
+before; otherwise paste its path into the panel's **Half-Life** field once. Maps can also be
+dragged from the system's file manager onto the 3D view.
+
 ## Hammer-style tools
 After an import, the 3D view's sidebar (press N) has a **GoldSrc** tab:
 
-- **Object Properties**: the active entity's class and every key, editable, with keys added
+- **Object Properties**: the active entity's class (click it to pick another from a searchable
+  list of the FGD's classes, with their descriptions; keys are kept) and every key, editable, with keys added
   and removed as in Hammer's key/value table. Moving or turning an entity updates its
   `origin` and `angles` (turn off "Update Keys on Move" to edit them by hand), and **Apply Keys**
   moves, turns and colours entities from their keys. **Targets** and **Callers** select what an
@@ -47,7 +55,9 @@ After an import, the 3D view's sidebar (press N) has a **GoldSrc** tab:
 - **Find Entities**: select entities by class, key and value, and frame them.
 - **Filter Control**: show or hide entities by class, like visgroups, and hide tool brushes
   (triggers, clips) in one click. **Show Target Links** draws a line from each entity to its targets.
-- **Add GoldSrc Entity** (also in Add menu, Shift+A): a point entity or light at the 3D cursor.
+- **Add GoldSrc Entity** (also in Add menu, Shift+A): a point entity or light at the 3D cursor,
+  its class picked from a searchable list of the FGD's classes (type to filter, by name or
+  description).
 
 ### Entity definitions (FGD)
 Like Hammer, the tools read the game's entity definitions from FGD files. The FGDs in the map's
@@ -58,10 +68,28 @@ FGD, separated by `;`). With them:
 - The key table shows each key's name from the FGD, a menu for its choices and flags
   (`spawnflags` as checkboxes), its help on the `?` button, and the class's keys not set yet.
 - Entities without a `model` key show the model of their class (`studio(...)`, or the default of
-  its `model` key, such as `hostage_entity`), and point entities are boxes of their class's size
-  and colour.
+  its `model` key, such as `hostage_entity`), in the sequence of its `sequence(...)` helper unless
+  the entity's own `sequence` key says otherwise.
+- The map looks as it does in an editor's 3D view (as JACK draws it):
+  - Point entities are solid boxes of their class's size and colour (magenta, ±8 units, when the
+    FGD names none), shaded by face direction, with a white arrow for classes with `flags(Angle)`.
+  - Classes with an `iconsprite(...)` show it, 16 units across, tinted by the entity's colour,
+    turned towards the 3D view as a billboard (towards the camera in renders); lights show
+    theirs beside their Blender light.
+  - Trigger, clip, origin, hint, skip and bevel textures are half see-through.
+  - Brush entities and models in a render mode are see-through by `renderamt` (never fainter than
+    0.2); glow and additive add light; `{` textures are cut out only in the colour, texture and
+    solid modes, as in the game.
 
-Without an FGD, Add Entity offers the classes already in the scene.
+For the full editor look, set **Level Editor Folder** to your JACK (or other editor) folder,
+either in the add-on's preferences or under **Game Data** at the top of the import dialog. The
+add-on finds the editor's `halflife.fgd` and `zhlt.fgd` (models for every monster and item),
+`zhlt.wad` (the trigger, clip and origin textures) and `sprites.pak` (entity icons) in it, and
+shows what it found. The WADs a map uses are found in its game folder by themselves, as editors do.
+
+Tool textures (trigger, clip, origin and the like) are only taken from a `zhlt.wad`, never from
+the map or the game's WADs: Valve's maps and `xeno.wad` hold joke pictures under those names.
+Without the editor folder they are drawn plain magenta.
 
 Changes stay in the .blend file: nothing is written back to the .bsp yet.
 

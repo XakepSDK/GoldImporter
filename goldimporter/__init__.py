@@ -24,7 +24,7 @@ if "bpy" in locals():
 
     for _module in (  # noqa: F821
         bsp, wad, textures, lightmap, entities, fgd, gamefiles, mdl, models,
-        decals, sky, spr, scenery, importer, mdl_operator, editor,
+        decals, sky, spr, scenery, editorfiles, importer, mdl_operator, editor, mapbrowser,
     ):
         importlib.reload(_module)
 else:
@@ -32,11 +32,13 @@ else:
         bsp,
         decals,
         editor,
+        editorfiles,
         entities,
         fgd,
         gamefiles,
         importer,
         lightmap,
+        mapbrowser,
         mdl,
         mdl_operator,
         models,
@@ -59,28 +61,61 @@ from bpy_extras.io_utils import ImportHelper, poll_file_object_drop
 class GoldImporterPreferences(AddonPreferences):
     bl_idname = __package__
 
-    wadpath: StringProperty(
-        name="Extra texture folder",
+    game_folder: StringProperty(
+        name="Half-Life Folder",
         description=(
-            "Optional folder with more WAD files, or with textures extracted from WADs as images "
-            "(one file per texture, named like the texture). The map's own mod folder and "
-            "Half-Life's valve folder are searched without this"
+            "Half-Life's folder (steamapps/common/Half-Life): the Maps panel lists its maps. "
+            "Found by itself in a default Steam install or from a map you imported"
         ),
         subtype="DIR_PATH",
     )
-
-    fgd_paths: StringProperty(
-        name="Entity definitions (FGD)",
+    editor_folder: StringProperty(
+        name="Level Editor Folder",
         description=(
-            "FGD files to read besides those found in the map's mod folder and in valve, separated "
-            "by ';' (for example a mod's or an editor's halflife.fgd). Later files replace classes of "
-            "earlier ones"
+            "Your level editor's folder (JACK, Hammer). Its entity definitions (halflife.fgd, zhlt.fgd), "
+            "tool textures (zhlt.wad) and entity icons (sprites.pak) are found in it by themselves"
+        ),
+        subtype="DIR_PATH",
+    )
+    wadpath: StringProperty(
+        name="Extra Texture Folder",
+        description=(
+            "Optional folder with more WAD files, or with textures extracted from WADs as images "
+            "(one file per texture, named like the texture). The WADs a map lists are found in its "
+            "game folder by themselves"
+        ),
+        subtype="DIR_PATH",
+    )
+    fgd_paths: StringProperty(
+        name="More FGD Files",
+        description=(
+            "FGD files to read besides the game's and the editor's, separated by ';'. "
+            "Later files replace classes of earlier ones"
         ),
     )
 
     def draw(self, context):
-        self.layout.prop(self, "wadpath")
-        self.layout.prop(self, "fgd_paths")
+        draw_game_data(self.layout, self)
+
+
+def draw_game_data(layout, preferences) -> None:
+    """The game and editor folders with what was found in the latter, then advanced settings."""
+    layout.prop(preferences, "game_folder")
+    layout.prop(preferences, "editor_folder")
+    folder = bpy.path.abspath(preferences.editor_folder) if preferences.editor_folder else ""
+    if folder:
+        found = editorfiles.find_editor_files(folder)
+        if found.summary():
+            layout.label(text=f"Found: {found.summary()}", icon="CHECKMARK")
+        else:
+            layout.label(text="No FGD, zhlt.wad or sprites.pak in this folder", icon="ERROR")
+    else:
+        layout.label(text="Set it for models, tool textures and icons as the editor shows them", icon="INFO")
+    header, body = layout.panel("goldimporter_advanced_data", default_closed=True)
+    header.label(text="Advanced")
+    if body is not None:
+        body.prop(preferences, "wadpath")
+        body.prop(preferences, "fgd_paths")
 
 
 class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
@@ -151,12 +186,15 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
     import_brush_entities: BoolProperty(
         name="Import Brush Entities",
         description="Import brush entities such as doors, triggers and func_wall",
-        default=False,
+        default=True,
     )
     import_point_entities: BoolProperty(
         name="Import Point Entities",
-        description="Import point entities as empties, with their keys as custom properties",
-        default=False,
+        description=(
+            "Import point entities: their model, icon sprite or a box of their class's size and colour, "
+            "with their keys as custom properties"
+        ),
+        default=True,
     )
     import_models: BoolProperty(
         name="Import Models",
@@ -211,6 +249,7 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
 
         addon = context.preferences.addons.get(__package__)
         folder = addon.preferences.wadpath if addon else ""
+        editor_folder = addon.preferences.editor_folder if addon else ""
         fgd_paths = [bpy.path.abspath(p.strip()) for p in (addon.preferences.fgd_paths if addon else "").split(";")]
         options = importer.ImportOptions(
             scale=self.scale,
@@ -230,6 +269,7 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
             import_sprites=self.import_sprites,
             texture_folders=[bpy.path.abspath(folder)] if folder else [],
             fgd_paths=[p for p in fgd_paths if p],
+            editor_folder=bpy.path.abspath(editor_folder) if editor_folder else "",
         )
 
         imported = 0
@@ -275,31 +315,49 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
+        addon = context.preferences.addons.get(__package__)
+        if addon is not None and addon.preferences is not None:
+            header, body = layout.panel("goldimporter_bsp_data", default_closed=bool(addon.preferences.editor_folder))
+            header.label(text="Game Data")
+            if body is not None:
+                draw_game_data(body, addon.preferences)
+
         layout.prop(self, "scale")
-        layout.prop(self, "create_materials")
-        column = layout.column()
-        column.enabled = self.create_materials
-        column.prop(self, "shading")
-        row = column.row()
-        row.enabled = self.shading == "LIGHTMAP"
-        row.prop(self, "lightmap_brightness")
-        column.prop(self, "brightness_adjust")
-        layout.prop(self, "import_lights")
-        row = layout.row()
-        row.enabled = self.import_lights
-        row.prop(self, "light_power")
-        layout.prop(self, "import_brush_entities")
-        layout.prop(self, "import_point_entities")
-        layout.prop(self, "import_models")
-        layout.prop(self, "stitch_changelevel")
-        column = layout.column()
-        column.enabled = self.create_materials
-        column.prop(self, "import_decals")
-        column.prop(self, "import_sprites")
-        layout.prop(self, "import_sky")
-        row = layout.row()
-        row.enabled = self.import_sky and self.create_materials
-        row.prop(self, "sky_faces")
+        header, body = layout.panel("goldimporter_bsp_look", default_closed=False)
+        header.label(text="Textures and Lighting")
+        if body is not None:
+            body.prop(self, "create_materials")
+            column = body.column()
+            column.enabled = self.create_materials
+            column.prop(self, "shading")
+            row = column.row()
+            row.enabled = self.shading == "LIGHTMAP"
+            row.prop(self, "lightmap_brightness")
+            column.prop(self, "brightness_adjust")
+            body.prop(self, "import_lights")
+            row = body.row()
+            row.enabled = self.import_lights
+            row.prop(self, "light_power")
+
+        header, body = layout.panel("goldimporter_bsp_entities", default_closed=False)
+        header.label(text="Entities")
+        if body is not None:
+            body.prop(self, "import_brush_entities", text="Brush Entities")
+            body.prop(self, "import_point_entities", text="Point Entities")
+            body.prop(self, "import_models", text="Models")
+            column = body.column()
+            column.enabled = self.create_materials
+            column.prop(self, "import_decals", text="Decals")
+            column.prop(self, "import_sprites", text="Sprites")
+
+        header, body = layout.panel("goldimporter_bsp_scenery", default_closed=True)
+        header.label(text="Sky and Level Changes")
+        if body is not None:
+            body.prop(self, "import_sky")
+            row = body.row()
+            row.enabled = self.import_sky and self.create_materials
+            row.prop(self, "sky_faces")
+            body.prop(self, "stitch_changelevel")
 
 
 class GOLDIMPORTER_FH_bsp(FileHandler):
@@ -326,9 +384,11 @@ def register():
     bpy.types.TOPBAR_MT_file_import.append(menu_func)
     bpy.types.TOPBAR_MT_file_import.append(mdl_operator.menu_func)
     editor.register()
+    mapbrowser.register()
 
 
 def unregister():
+    mapbrowser.unregister()
     editor.unregister()
     bpy.types.TOPBAR_MT_file_import.remove(mdl_operator.menu_func)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func)

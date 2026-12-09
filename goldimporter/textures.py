@@ -75,12 +75,27 @@ def search_folders(map_path: str, extra_folders: list[str] = ()) -> list[str]:
     return folders
 
 
+# Compiler tool textures. They come with the map compiler and editors (zhlt.wad); a game WAD
+# or a map that holds one of these names may hold something else (Half-Life's xeno.wad and
+# its campaign maps have a face as "aaatrigger"), so they are only taken from zhlt.wad or the
+# folders given for them, and are otherwise drawn in a plain colour.
+TOOL_TEXTURES = frozenset(
+    {"aaatrigger", "trigger", "clip", "origin", "null", "skip", "hint", "bevel", "solidhint", "bevelhint", "noclip",
+     "contentempty", "contentwater", "cliphull1", "cliphull2", "cliphull3"}
+)
+TOOL_WAD = "zhlt.wad"
+
+
 class TextureResolver:
     """Finds each texture of a map, opening WAD files only when needed."""
 
-    def __init__(self, bsp: Bsp, map_path: str, extra_folders: list[str] = ()):
+    def __init__(self, bsp: Bsp, map_path: str, extra_folders: list[str] = (), tool_folders: list[str] = ()):
         self.folders = search_folders(map_path, extra_folders)
         self.extra_folders = [f for f in extra_folders if f]
+        # Where tool textures may come from besides a zhlt.wad: the extra folders and these
+        # (an editor's folders, found from its FGD).
+        self.tool_folders = [f for f in (*self.extra_folders, *tool_folders) if f and os.path.isdir(f)]
+        self._tool_order: list[Wad] | None = None
         self._listed = wad_names(bsp)
         self._wads: dict[str, Wad | None] = {}
         self._search_order: list[Wad] | None = None
@@ -121,6 +136,10 @@ class TextureResolver:
         return wads
 
     def find(self, texture: MipTexture) -> TextureSource | None:
+        # Tool textures first, even before the map's own copy: Valve's maps embed joke
+        # pictures under these names (a face as "aaatrigger"), which no editor shows.
+        if texture.name.lower() in TOOL_TEXTURES:
+            return self._find_tool(texture)
         if texture.embedded:
             return TextureSource(miptex=texture.data, origin="bsp")
         # The WADs the map lists come first, then any other WAD in the search folders.
@@ -138,4 +157,21 @@ class TextureResolver:
                 path = files.get(texture.name.lower() + extension)
                 if path:
                     return TextureSource(image_path=path, origin=path)
+        return None
+
+    def _find_tool(self, texture: MipTexture) -> TextureSource | None:
+        if self._tool_order is None:
+            wads = []
+            for folder in [*self.tool_folders, *self.folders]:
+                for lower, path in sorted(_listdir_lower(folder).items()):
+                    in_tool_folder = folder in self.tool_folders and lower.endswith(".wad")
+                    if lower == TOOL_WAD or in_tool_folder:
+                        wad = self._open(path)
+                        if wad and wad not in wads:
+                            wads.append(wad)
+            self._tool_order = wads
+        for wad in self._tool_order:
+            data = wad.read(texture.name)
+            if data:
+                return TextureSource(miptex=data, origin=os.path.basename(wad.path))
         return None

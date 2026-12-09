@@ -307,8 +307,10 @@ def test_alpha_tested_material(game):
     bpy = _bpy()
     fence = bpy.data.materials["test/{fence"]
     shader = next(node for node in fence.node_tree.nodes if node.type == "BSDF_PRINCIPLED")
-    assert shader.inputs["Alpha"].is_linked
-    assert fence.surface_render_method == "DITHERED"
+    # On the world the see-through pixels show their colour, as editors and the game draw
+    # them; only entities in the colour, texture or solid render mode cut them out.
+    assert not shader.inputs["Alpha"].is_linked
+    assert fence["goldimporter_masked"]
     pixels = np.array(bpy.data.images["{fence"].pixels[:]).reshape(-1, 4)
     assert (pixels[:, 3] == 0).sum() == fx.FENCE_INDICES.count(255)
     assert not bpy.data.materials["test/FloorEmb"].node_tree.nodes["Principled BSDF"].inputs["Alpha"].is_linked
@@ -413,12 +415,14 @@ def test_point_entities(game):
     assert sorted(o.name for o in entities.objects) == ["info_landmark", "info_player_start"]
     assert result.entities == 2
     start = bpy.data.objects["info_player_start"]
-    assert start.type == "EMPTY"
+    # Without entity definitions: Hammer's default 16-unit purple box.
+    assert start.type == "MESH" and len(start.data.vertices) == 8
+    assert start.data.vertices[0].co.x == pytest.approx(-8 * SCALE)
     assert tuple(start.rotation_euler) == pytest.approx((0, 0, pi / 2))
     assert tuple(start.location) == pytest.approx((-64 * SCALE, -64 * SCALE, 36 * SCALE))
     assert start["angles"] == "0 90 0"
-    # Lights and brush entities are not empties.
-    assert all(o.type == "EMPTY" for o in entities.objects)
+    # Lights and brush entities are elsewhere; every point entity here is a box.
+    assert all(o.type == "MESH" for o in entities.objects)
 
 
 def test_angle_key(game):

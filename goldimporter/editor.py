@@ -20,12 +20,12 @@ import os
 from math import asin, atan2, cos, degrees, radians, sin
 
 import bpy
-from bpy.props import BoolProperty, CollectionProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup, UIList
 from mathutils import Euler, Vector
 
 from . import fgd as fgd_reader
-from .importer import show_definition
+from .importer import new_point_entity, style_point_entity
 
 DEFAULT_SCALE = 0.03125
 INTERNAL_PREFIX = "goldimporter_"
@@ -394,12 +394,41 @@ def _active_entity_changed(self, context):
     context.view_layer.objects.active = obj
 
 
-def _classname_search(self, context, edit_text):
-    found = definitions(context, context.active_object)
-    names = {c.name for c in found.point_classes()} if found is not None else set()
-    names.update(str(obj["classname"]) for obj in scene_entities(context.scene))
-    edit_text = edit_text.lower()
-    return sorted(name for name in names if edit_text in name.lower())
+# Blender keeps no reference to the strings of dynamic enum items: they must be kept here.
+_class_items_cache: dict[str, list[tuple[str, str, str]]] = {}
+
+
+def class_items(context, obj=None, solid: bool = False) -> list[tuple[str, str, str]]:
+    """Enum items for picking a class: the FGD's point (or brush) classes, with their
+    descriptions, and the classes in the scene; sorted by name."""
+    found = definitions(context, obj if obj is not None else context.active_object)
+    described: dict[str, str] = {}
+    if found is not None:
+        for entity_class in found.classes.values():
+            if entity_class.is_solid if solid else entity_class.is_point:
+                described[entity_class.name] = entity_class.description
+    for other in scene_entities(context.scene):
+        name = str(other["classname"])
+        if name not in described and (entity_kind(other) == "brush") == solid and name != "worldspawn":
+            described[name] = ""
+    items = []
+    for name in sorted(described, key=str.lower):
+        description = described[name]
+        short = description if len(description) <= 48 else description[:47] + "…"
+        items.append((name, f"{name}  ·  {short}" if short else name, description or name))
+    if not items:
+        items = [("info_target", "info_target", "A point other entities can aim at")]
+    _class_items_cache["solid" if solid else "point"] = items
+    return items
+
+
+def _point_class_items(self, context):
+    return class_items(context)
+
+
+def _change_class_items(self, context):
+    obj = context.active_object
+    return class_items(context, obj, solid=obj is not None and entity_kind(obj) == "brush")
 
 
 class GOLDSRC_PG_scene(PropertyGroup):
@@ -769,16 +798,20 @@ class GOLDSRC_OT_hide_tool_brushes(Operator):
 class GOLDSRC_OT_add_entity(Operator):
     bl_idname = "goldsrc.add_entity"
     bl_label = "Add GoldSrc Entity"
-    bl_description = "Add a point entity at the 3D cursor"
+    bl_description = "Add a point entity at the 3D cursor: pick its class from a searchable list"
     bl_options = {"REGISTER", "UNDO"}
+    bl_property = "class_choice"
 
-    classname: StringProperty(name="Class", default="info_target", search=_classname_search)
+    class_choice: EnumProperty(name="Class", items=_point_class_items)
+    # For scripts: a class by name, which need not be in any FGD.
+    classname: StringProperty(name="Class Name", options={"SKIP_SAVE"})
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self)
+        context.window_manager.invoke_search_popup(self)
+        return {"RUNNING_MODAL"}
 
     def execute(self, context):
-        classname = self.classname.strip()
+        classname = self.classname.strip() or self.class_choice
         if not classname:
             return {"CANCELLED"}
         kind = LIGHT_CLASSES.get(classname)
@@ -790,10 +823,7 @@ class GOLDSRC_OT_add_entity(Operator):
             if kind != "POINT":
                 obj["pitch"] = "-90"
         else:
-            obj = bpy.data.objects.new(classname, None)
-            obj.empty_display_type = "ARROWS"
-            obj.empty_display_size = 0.5
-            obj.show_name = True
+            obj = new_point_entity(classname, None, DEFAULT_SCALE)
         obj["classname"] = classname
         obj.location = context.scene.cursor.location
         collection = _entities_collection(context)
@@ -803,8 +833,8 @@ class GOLDSRC_OT_add_entity(Operator):
             for key, value in definition.default_keys().items():
                 if key not in obj.keys() and len(key.encode("utf-8")) <= 63:
                     obj[key] = value
-            if obj.type == "EMPTY":
-                show_definition(obj, definition, map_scale(obj))
+        if obj.type == "MESH":
+            style_point_entity(obj, definition, map_scale(obj))
         context.view_layer.update()
         write_keys(obj, keys_from_transform(obj))
         if kind in ("SPOT", "SUN"):
@@ -815,6 +845,44 @@ class GOLDSRC_OT_add_entity(Operator):
             other.select_set(False)
         obj.select_set(True)
         context.view_layer.objects.active = obj
+        return {"FINISHED"}
+
+
+class GOLDSRC_OT_change_class(Operator):
+    bl_idname = "goldsrc.change_class"
+    bl_label = "Change Class"
+    bl_description = "Pick the entity's class from a searchable list, as Hammer's Class menu; keys are kept"
+    bl_options = {"REGISTER", "UNDO"}
+    bl_property = "class_choice"
+
+    class_choice: EnumProperty(name="Class", items=_change_class_items)
+
+    @classmethod
+    def poll(cls, context):
+        return is_entity(context.active_object) and context.active_object.get("classname") != "worldspawn"
+
+    def invoke(self, context, event):
+        context.window_manager.invoke_search_popup(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        obj = context.active_object
+        old = str(obj.get("classname", ""))
+        new = self.class_choice
+        if not new or new == old:
+            return {"CANCELLED"}
+        obj["classname"] = new
+        if obj.name.startswith(old):
+            obj.name = new + obj.name[len(old):]
+        definition = entity_class(context, obj)
+        if definition is not None:
+            for key, value in definition.default_keys().items():
+                if key not in obj.keys() and len(key.encode("utf-8")) <= 63:
+                    obj[key] = value
+        # Boxes take the new class's size and colour.
+        if obj.type == "MESH" and obj.data.get("goldimporter_box"):
+            style_point_entity(obj, definition, map_scale(obj))
+        refresh_classes(context.scene)
         return {"FINISHED"}
 
 
@@ -905,9 +973,13 @@ class GOLDSRC_PT_entity(_GoldSrcPanel, Panel):
             remember([obj])
         props = context.scene.goldsrc
         definition = entity_class(context, obj)
-        layout.prop(obj, '["classname"]', text="Class")
+        row = layout.row(align=True)
+        row.label(text="Class")
+        row.operator("goldsrc.change_class", text=str(obj.get("classname", "")), icon="DOWNARROW_HLT")
         if definition is not None and definition.description:
             layout.label(text=definition.description, icon="INFO")
+        elif definition is None and definitions(context, obj) is not None:
+            layout.label(text="Not in the FGD: its keys are shown as they are", icon="ERROR")
         column = layout.column(align=True)
         for key in entity_keys(obj):
             if key == "classname":
@@ -1015,6 +1087,37 @@ def _draw_links():
     gpu.state.blend_set("NONE")
 
 
+def _view_matrix():
+    """The camera matrix of the largest 3D view, or None."""
+    best, area_size = None, -1
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D" and area.width * area.height > area_size:
+                region_3d = area.spaces.active.region_3d
+                if region_3d is not None:
+                    best, area_size = region_3d.view_matrix.inverted(), area.width * area.height
+    return best
+
+
+def follow_view() -> float:
+    """Keeps the sprites' view object on the 3D view, so they face it as billboards."""
+    from .scenery import VIEW_OBJECT
+
+    obj = bpy.data.objects.get(VIEW_OBJECT)
+    if obj is None:
+        return 0.5
+    try:
+        matrix = _view_matrix()
+    except (AttributeError, ReferenceError):
+        return 0.5
+    if matrix is not None:
+        current = obj.matrix_world
+        rows = zip(current, matrix, strict=True)
+        if any(abs(a - b) > 1e-5 for row_a, row_b in rows for a, b in zip(row_a, row_b, strict=True)):
+            obj.matrix_world = matrix
+    return 0.05
+
+
 def menu_add(self, context):
     self.layout.operator("goldsrc.add_entity", text="GoldSrc Entity", icon="EMPTY_AXIS")
 
@@ -1036,6 +1139,7 @@ classes = (
     GOLDSRC_OT_show_all,
     GOLDSRC_OT_hide_tool_brushes,
     GOLDSRC_OT_add_entity,
+    GOLDSRC_OT_change_class,
     GOLDSRC_UL_entities,
     GOLDSRC_UL_classes,
     GOLDSRC_PT_entity,
@@ -1054,10 +1158,13 @@ def register():
     bpy.app.handlers.load_post.append(_on_load)
     if not bpy.app.background:
         _draw_handle = bpy.types.SpaceView3D.draw_handler_add(_draw_links, (), "WINDOW", "POST_VIEW")
+        bpy.app.timers.register(follow_view, first_interval=0.5, persistent=True)
 
 
 def unregister():
     global _draw_handle
+    if bpy.app.timers.is_registered(follow_view):
+        bpy.app.timers.unregister(follow_view)
     if _draw_handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_draw_handle, "WINDOW")
         _draw_handle = None
