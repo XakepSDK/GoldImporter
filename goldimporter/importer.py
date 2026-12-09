@@ -15,6 +15,8 @@ from mathutils import Euler, Vector
 from . import models, scenery
 from .bsp import Bsp, BspError, read_bsp
 from .entities import set_entity_keys
+from .fgd import Fgd, FgdError, find_fgds, read_fgd
+from .gamefiles import mod_folders
 from .lightmap import Atlas, build_atlas
 from .textures import TextureResolver
 from .wad import WadError, decode_miptex
@@ -48,6 +50,8 @@ class ImportOptions:
     sky_faces: bool = True
     import_sprites: bool = True
     texture_folders: list[str] = field(default_factory=list)
+    # Entity definitions read besides those found in the map's mod folders.
+    fgd_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -65,6 +69,7 @@ class ImportResult:
     missing_wads: list[str] = field(default_factory=list)
     # Sprites, sky images and decal textures not found.
     missing_files: list[str] = field(default_factory=list)
+    fgd_files: list[str] = field(default_factory=list)
 
 
 class ImportError_(Exception):
@@ -180,9 +185,15 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
                 collection.objects.link(obj)
             result.sprites = len(sprites)
 
+    fgd_files, definitions = load_definitions(filepath, options.fgd_paths, result.missing_files)
+    root["goldimporter_fgd"] = ";".join(fgd_files)
+    result.fgd_files = fgd_files
+
     placed: set[int] = set()
     if options.import_models:
-        placed = models.add_map_models(bsp.entities, filepath, options, root, result, _entity_angles, _vec3)
+        placed = models.add_map_models(
+            bsp.entities, filepath, options, root, result, _entity_angles, _vec3, _fgd_models(bsp, definitions)
+        )
 
     lights = []
     points = []
@@ -204,7 +215,7 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
             if options.import_lights:
                 lights.append(_light_add(entity, options, targets))
         elif options.import_point_entities:
-            points.append(_entity_add(entity, options.scale))
+            points.append(_entity_add(entity, options.scale, definitions))
 
     if lights:
         collection = bpy.data.collections.new(f"{map_name}_lights")
@@ -252,7 +263,55 @@ def _entity_angles(entity: dict[str, str]) -> tuple[float, float, float]:
     return pitch, yaw, roll
 
 
-def _entity_add(entity: dict[str, str], scale: float) -> bpy.types.Object:
+def load_definitions(map_path: str, extra: list[str], missing: list[str]) -> tuple[list[str], Fgd | None]:
+    """The FGD files for a map: Half-Life's, then its mod's, then the extra ones; read."""
+    files = find_fgds(list(reversed(mod_folders(map_path))))
+    for path in extra:
+        if path and path not in files:
+            files.append(path)
+    readable = [path for path in files if os.path.isfile(path)]
+    missing.extend(path for path in files if path not in readable and path not in missing)
+    if not readable:
+        return [], None
+    try:
+        return readable, read_fgd(readable)
+    except (OSError, FgdError) as error:
+        missing.append(str(error))
+        return [], None
+
+
+def _fgd_models(bsp: Bsp, definitions: Fgd | None) -> dict[int, str]:
+    """Models of entities without a "model" key, as their class's definition shows them."""
+    if definitions is None:
+        return {}
+    found = {}
+    for entity in bsp.entities:
+        if entity.get("model") or "origin" not in entity:
+            continue
+        entity_class = definitions.get(entity.get("classname", ""))
+        if entity_class is None:
+            continue
+        model = entity_class.studio or ""
+        if not model and entity_class.studio == "" and "model" in entity_class.keys:
+            model = entity_class.keys["model"].default
+        if model.lower().endswith(".mdl"):
+            found[id(entity)] = model
+    return found
+
+
+def show_definition(obj: bpy.types.Object, entity_class, scale: float) -> None:
+    """Draw a point entity as Hammer does: a box of its class's size and colour."""
+    if entity_class is None:
+        return
+    if entity_class.size is not None:
+        low, high = entity_class.size
+        obj.empty_display_type = "CUBE"
+        obj.empty_display_size = max(max(abs(c) for c in low), max(abs(c) for c in high)) * scale
+    if entity_class.color is not None:
+        obj.color = (*(c / 255.0 for c in entity_class.color), 1.0)
+
+
+def _entity_add(entity: dict[str, str], scale: float, definitions: Fgd | None = None) -> bpy.types.Object:
     obj = bpy.data.objects.new(entity["classname"], None)
     obj.location = Vector(_vec3(entity["origin"])) * scale
     pitch, yaw, roll = _entity_angles(entity)
@@ -261,6 +320,8 @@ def _entity_add(entity: dict[str, str], scale: float) -> bpy.types.Object:
     obj.empty_display_type = "ARROWS"
     obj.empty_display_size = 16 * scale
     obj.show_name = True
+    if definitions is not None:
+        show_definition(obj, definitions.get(entity["classname"]), scale)
     set_entity_keys(obj, entity)
     return obj
 

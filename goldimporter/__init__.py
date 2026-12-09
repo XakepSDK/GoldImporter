@@ -23,7 +23,7 @@ if "bpy" in locals():
     import importlib
 
     for _module in (  # noqa: F821
-        bsp, wad, textures, lightmap, entities, gamefiles, mdl, models,
+        bsp, wad, textures, lightmap, entities, fgd, gamefiles, mdl, models,
         decals, sky, spr, scenery, importer, mdl_operator, editor,
     ):
         importlib.reload(_module)
@@ -33,6 +33,7 @@ else:
         decals,
         editor,
         entities,
+        fgd,
         gamefiles,
         importer,
         lightmap,
@@ -68,8 +69,18 @@ class GoldImporterPreferences(AddonPreferences):
         subtype="DIR_PATH",
     )
 
+    fgd_paths: StringProperty(
+        name="Entity definitions (FGD)",
+        description=(
+            "FGD files to read besides those found in the map's mod folder and in valve, separated "
+            "by ';' (for example a mod's or an editor's halflife.fgd). Later files replace classes of "
+            "earlier ones"
+        ),
+    )
+
     def draw(self, context):
         self.layout.prop(self, "wadpath")
+        self.layout.prop(self, "fgd_paths")
 
 
 class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
@@ -200,6 +211,7 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
 
         addon = context.preferences.addons.get(__package__)
         folder = addon.preferences.wadpath if addon else ""
+        fgd_paths = [bpy.path.abspath(p.strip()) for p in (addon.preferences.fgd_paths if addon else "").split(";")]
         options = importer.ImportOptions(
             scale=self.scale,
             shading=self.shading,
@@ -217,6 +229,7 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
             sky_faces=self.sky_faces,
             import_sprites=self.import_sprites,
             texture_folders=[bpy.path.abspath(folder)] if folder else [],
+            fgd_paths=[p for p in fgd_paths if p],
         )
 
         imported = 0

@@ -1,0 +1,279 @@
+"""Entity definitions (FGD): the reader, and their use by the importer and the sidebar."""
+
+import os
+
+import goldsrc_fixture as fx
+import mdl_fixture
+import pytest
+
+from goldimporter.fgd import FgdError, find_fgds, parse_fgd, read_fgd, tokenize
+
+SCALE = 0.03125
+
+FGD = """
+// A small game definition, written for these tests.
+@mapsize(-4096, 4096)
+
+@BaseClass = Targetname [ targetname(target_source) : "Name" ]
+@BaseClass = Angles [ angles(string) : "Pitch Yaw Roll (Y Z X)" : "0 0 0" ]
+@BaseClass base(Targetname) size(-8 -8 -8, 8 8 8) color(255 0 0) = Glowing
+[
+    rendermode(choices) : "Render Mode" : 0 : "How it is drawn" =
+    [
+        0 : "Normal"
+        5 : "Additive"
+    ]
+]
+
+@SolidClass = worldspawn : "World entity" [ skyname(string) : "Sky" ]
+
+@PointClass base(Glowing, Angles) studio("models/crate.mdl") = item_crate : "A crate" +
+    " you can break"
+[
+    health(integer) : "Strength" : 20 : "Damage it takes"
+    spawnflags(flags) =
+    [
+        1 : "Start Open" : 0
+        4 : "Breakable" : 1
+        8 : "Silent" : 1
+    ]
+]
+
+@PointClass base(Targetname) size(16 16 72) iconsprite("sprites/x.spr") = info_player_start : "Player start" []
+
+@PointClass base(Targetname) = info_target : "Target" []
+
+@SolidClass base(Targetname) = func_wall : "Wall"
+[
+    rendermode(choices) : "Render Mode" : 2 = [ 2 : "Texture" ]
+]
+"""
+
+
+# --------------------------------------------------------------------------- the reader
+
+
+def test_classes_and_kinds():
+    fgd = parse_fgd(FGD)
+    assert {c.name for c in fgd.point_classes()} == {"item_crate", "info_player_start", "info_target"}
+    assert fgd.get("FUNC_WALL").is_solid
+    assert fgd.get("glowing").kind == "BaseClass"
+
+
+def test_description_joined_with_plus():
+    assert parse_fgd(FGD).get("item_crate").description == "A crate you can break"
+
+
+def test_keys_come_from_bases_and_own_keys_win():
+    fgd = parse_fgd(FGD)
+    crate = fgd.get("item_crate")
+    assert list(crate.keys) == ["targetname", "rendermode", "angles", "health", "spawnflags"]
+    health = crate.keys["health"]
+    assert (health.type, health.label, health.default, health.help) == ("integer", "Strength", "20", "Damage it takes")
+    assert fgd.get("func_wall").keys["rendermode"].default == "2"
+
+
+def test_choices_and_flags():
+    crate = parse_fgd(FGD).get("item_crate")
+    rendermode = crate.keys["rendermode"]
+    assert [(c.value, c.name) for c in rendermode.choices] == [("0", "Normal"), ("5", "Additive")]
+    assert rendermode.help == "How it is drawn"
+    flags = crate.keys["spawnflags"]
+    assert flags.type == "flags"
+    assert [(c.value, c.default) for c in flags.choices] == [("1", False), ("4", True), ("8", True)]
+
+
+def test_default_keys_sum_default_flags():
+    crate = parse_fgd(FGD).get("item_crate")
+    assert crate.default_keys() == {"rendermode": "0", "angles": "0 0 0", "health": "20", "spawnflags": "12"}
+
+
+def test_helpers_and_their_inheritance():
+    fgd = parse_fgd(FGD)
+    crate = fgd.get("item_crate")
+    assert crate.size == ((-8, -8, -8), (8, 8, 8))  # from the Glowing base
+    assert crate.color == (255, 0, 0)
+    assert crate.studio == "models/crate.mdl"
+    start = fgd.get("info_player_start")
+    assert start.size == ((-8, -8, -36), (8, 8, 36))  # a single size is centred
+    assert start.iconsprite == "sprites/x.spr"
+
+
+def test_unknown_base_is_ignored():
+    fgd = parse_fgd('@PointClass base(Nowhere) = thing : "x" [ a(string) : "A" ]')
+    assert list(fgd.get("thing").keys) == ["a"]
+
+
+def test_recursive_bases_do_not_loop():
+    fgd = parse_fgd("@BaseClass base(B) = A [ a(string) ]\n@BaseClass base(A) = B [ b(string) ]")
+    assert set(fgd.get("a").keys) == {"a", "b"}
+
+
+def test_tokens_keep_comments_out_and_count_lines():
+    tokens = tokenize('// comment\n@PointClass = a : "x" // more\n[]')
+    assert [t.text for t in tokens] == ["@PointClass", "=", "a", ":", "x", "[", "]"]
+    assert tokens[0].line == 2
+
+
+def test_errors_name_the_line():
+    with pytest.raises(FgdError, match=r"<fgd>:2"):
+        parse_fgd('\n@PointClass "oops" = a []')
+
+
+def test_include_and_later_files_win(tmp_path):
+    (tmp_path / "base.fgd").write_text('@PointClass = a : "from base" []\n@PointClass = b : "b" []')
+    (tmp_path / "mod.fgd").write_text('@include "base.fgd"\n@PointClass = a : "from mod" []')
+    fgd = read_fgd([str(tmp_path / "mod.fgd")])
+    assert fgd.get("a").description == "from mod"
+    assert fgd.get("b") is not None
+
+
+def test_find_fgds(tmp_path):
+    (tmp_path / "x.FGD").write_text("")
+    (tmp_path / "y.txt").write_text("")
+    assert find_fgds([str(tmp_path), str(tmp_path / "missing")]) == [str(tmp_path / "x.FGD")]
+
+
+@pytest.mark.original
+def test_the_counter_strike_fgd():
+    root = os.environ.get("GOLDSRC_DIR")
+    path = os.path.join(root or "", "cstrike", "halflife-cs.fgd")
+    if not root or not os.path.isfile(path):
+        pytest.skip("set GOLDSRC_DIR to a Half-Life folder with cstrike/halflife-cs.fgd")
+    fgd = read_fgd([path])
+    assert len(fgd.point_classes()) > 30
+    armoury = fgd.get("armoury_entity")
+    assert armoury.keys["item"].choices[4].name == "weapon_ak47"
+    assert fgd.get("hostage_entity").keys["model"].default == "models/hostage.mdl"
+
+
+# --------------------------------------------------------------------------- in Blender
+
+
+@pytest.fixture
+def fgd_game(game, blender):
+    mod = os.path.dirname(game.maps)
+    with open(os.path.join(mod, "test.fgd"), "w") as file:
+        file.write(FGD)
+    os.makedirs(os.path.join(mod, "models"), exist_ok=True)
+    with open(os.path.join(mod, "models", "crate.mdl"), "wb") as file:
+        file.write(mdl_fixture.crate_model())
+    entities = fx.make_entities(fx.WAD_PATH_KEY) + [
+        {"classname": "item_crate", "origin": "8 8 8", "health": "5"},
+        {"classname": "info_target", "origin": "0 0 0", "targetname": "t1"},
+    ]
+    with open(game.map_path, "wb") as file:
+        file.write(fx.make_map(entities=entities))
+    return game
+
+
+def _import(bpy, game, **options):
+    options.setdefault("import_point_entities", True)
+    assert bpy.ops.goldimporter.bsp(filepath=game.map_path, **options) == {"FINISHED"}
+
+
+def _entity(bpy, classname):
+    return next(o for o in bpy.context.scene.objects if o.get("classname") == classname)
+
+
+def test_import_finds_the_mods_fgd(fgd_game, blender):
+    _import(blender, fgd_game)
+    root = blender.data.collections["test"]
+    assert root["goldimporter_fgd"].endswith("test.fgd")
+
+
+def test_entity_without_model_key_shows_its_classes_model(fgd_game, blender):
+    _import(blender, fgd_game)
+    crate = _entity(blender, "item_crate")
+    assert crate.type == "MESH"
+    assert "model" not in crate  # the map's keys only
+    assert len([o for o in blender.context.scene.objects if o.get("classname") == "item_crate"]) == 1
+
+
+def test_point_entity_drawn_at_its_classes_size(fgd_game, blender):
+    import bpy
+
+    _import(bpy, fgd_game, import_models=False)
+    start = _entity(bpy, "info_player_start")
+    assert start.empty_display_type == "CUBE"
+    assert start.empty_display_size == pytest.approx(36 * SCALE)
+
+
+def test_add_entity_fills_in_defaults(fgd_game, blender):
+    _import(blender, fgd_game)
+    assert blender.ops.goldsrc.add_entity(classname="item_crate") == {"FINISHED"}
+    obj = blender.context.active_object
+    assert obj["health"] == "20" and obj["spawnflags"] == "12" and obj["rendermode"] == "0"
+    assert tuple(obj.color[:3]) == pytest.approx((1, 0, 0))
+
+
+def test_classname_search_offers_fgd_classes(fgd_game, blender):
+    from goldimporter import editor
+
+    _import(blender, fgd_game)
+    names = editor._classname_search(None, blender.context, "info")
+    assert "info_target" in names and "info_player_start" in names
+
+
+def test_set_toggle_and_default_keys(fgd_game, blender):
+    _import(blender, fgd_game)
+    crate = _entity(blender, "item_crate")
+    blender.context.view_layer.objects.active = crate
+    assert blender.ops.goldsrc.set_key(key="rendermode", value="5", use_value=True) == {"FINISHED"}
+    assert crate["rendermode"] == "5"
+    assert blender.ops.goldsrc.set_key(key="spawnflags") == {"FINISHED"}  # the default flags
+    assert crate["spawnflags"] == "12"
+    blender.ops.goldsrc.toggle_flag(key="spawnflags", bit=1)
+    assert crate["spawnflags"] == "13"
+    blender.ops.goldsrc.toggle_flag(key="spawnflags", bit=4)
+    assert crate["spawnflags"] == "9"
+
+
+def test_key_help_description(fgd_game, blender):
+    from goldimporter import editor
+
+    _import(blender, fgd_game)
+    blender.context.view_layer.objects.active = _entity(blender, "item_crate")
+    props = type("P", (), {"key": "health"})()
+    text = editor.GOLDSRC_OT_key_help.description(blender.context, props)
+    assert "Strength" in text and "Damage it takes" in text
+
+
+def test_preference_fgd_paths(game, blender, tmp_path):
+    path = tmp_path / "extra.fgd"
+    path.write_text('@PointClass = my_thing : "Mine" [ size(integer) : "Size" : 3 ]')
+    prefs = blender.context.preferences.addons.get("goldimporter")
+    if prefs is None:
+        pytest.skip("the add-on is registered without preferences in this test run")
+    prefs.preferences.fgd_paths = str(path)
+    _import(blender, game)
+    assert blender.ops.goldsrc.add_entity(classname="my_thing") == {"FINISHED"}
+    assert blender.context.active_object["size"] == "3"
+
+
+class _Stub:
+    """Stands in for a UILayout: takes every call, so a panel's draw() can run headless."""
+
+    def __getattr__(self, name):
+        return self
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def __setattr__(self, name, value):
+        pass
+
+    def panel(self, *args, **kwargs):
+        return self, self
+
+
+@pytest.mark.parametrize("classname", ["item_crate", "info_target", "worldspawn", "light"])
+def test_panels_draw_without_errors(fgd_game, blender, classname):
+    from goldimporter import editor
+
+    _import(blender, fgd_game)
+    obj = _entity(blender, classname)
+    blender.context.view_layer.objects.active = obj
+    for panel in (editor.GOLDSRC_PT_entity, editor.GOLDSRC_PT_report, editor.GOLDSRC_PT_filters):
+        holder = type("Holder", (), {"layout": _Stub()})()
+        panel.draw(holder, blender.context)

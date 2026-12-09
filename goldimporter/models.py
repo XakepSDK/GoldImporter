@@ -275,7 +275,7 @@ def _int(entity: dict[str, str], key: str) -> int:
     return finite_int(entity.get(key, "0"))
 
 
-def add_map_models(entities, map_path: str, options, root, result, angles_of, vec3) -> set[int]:
+def add_map_models(entities, map_path: str, options, root, result, angles_of, vec3, fallback_models=None) -> set[int]:
     """The map importer's hook: models of the map's entities in a "<map>_models" collection.
 
     Returns the ids of the entity dicts placed, which then need no empty.
@@ -287,6 +287,7 @@ def add_map_models(entities, map_path: str, options, root, result, angles_of, ve
         angles_of,
         vec3,
         options.texture_folders,
+        fallback_models,
     )
     result.missing_models = found.missing_models + found.bad_models
     if found.objects:
@@ -305,10 +306,13 @@ def import_entity_models(
     angles_of,
     vec3,
     extra_folders: list[str] = (),
+    fallback_models: dict[int, str] | None = None,
 ) -> ModelImport:
     """An object for each point entity whose "model" key names a .mdl file.
 
     ``angles_of`` and ``vec3`` read an entity's angles and origin as the map importer does.
+    ``fallback_models`` gives, by id of the entity dict, the model of entities without a
+    "model" key (from the game's entity definitions).
     """
     result = ModelImport()
     folders = search_folders(map_path, extra_folders)
@@ -316,7 +320,7 @@ def import_entity_models(
     found: dict[str, str | None] = {}
     unreadable: set[str] = set()
     for entity in entities:
-        model = entity.get("model", "").strip()
+        model = entity.get("model", "").strip() or (fallback_models or {}).get(id(entity), "")
         if not model.lower().endswith(".mdl") or "origin" not in entity:
             continue
         key = model.replace("\\", "/").lower()

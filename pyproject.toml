@@ -2,7 +2,7 @@
 # is the goldimporter/ folder, packaged as a Blender extension by tools/build.py.
 [project]
 name = "goldimporter"
-version = "2.1.0"
+version = "2.2.0"
 description = "Blender add-on importing GoldSrc (Half-Life 1) BSP v30 maps"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.13"

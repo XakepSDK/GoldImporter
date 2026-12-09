@@ -16,6 +16,7 @@ Changes stay in Blender: nothing is written back to the .bsp.
 
 from __future__ import annotations
 
+import os
 from math import asin, atan2, cos, degrees, radians, sin
 
 import bpy
@@ -23,60 +24,13 @@ from bpy.props import BoolProperty, CollectionProperty, IntProperty, PointerProp
 from bpy.types import Operator, Panel, PropertyGroup, UIList
 from mathutils import Euler, Vector
 
+from . import fgd as fgd_reader
+from .importer import show_definition
+
 DEFAULT_SCALE = 0.03125
 INTERNAL_PREFIX = "goldimporter_"
 TOOL_TEXTURES = ("aaatrigger", "clip", "origin", "null", "skip", "hint", "bevel")
 LIGHT_CLASSES = {"light": "POINT", "light_spot": "SPOT", "light_environment": "SUN"}
-
-# Common GoldSrc entity classes, offered when adding an entity (besides those in the scene).
-COMMON_CLASSES = (
-    "ambient_generic",
-    "armoury_entity",
-    "cycler",
-    "cycler_sprite",
-    "env_beam",
-    "env_explosion",
-    "env_fade",
-    "env_glow",
-    "env_message",
-    "env_render",
-    "env_shake",
-    "env_sound",
-    "env_spark",
-    "env_sprite",
-    "func_bomb_target",
-    "func_breakable",
-    "func_button",
-    "func_buyzone",
-    "func_door",
-    "func_door_rotating",
-    "func_illusionary",
-    "func_ladder",
-    "func_wall",
-    "game_text",
-    "hostage_entity",
-    "info_bomb_target",
-    "info_landmark",
-    "info_null",
-    "info_player_deathmatch",
-    "info_player_start",
-    "info_target",
-    "infodecal",
-    "light",
-    "light_environment",
-    "light_spot",
-    "monster_furniture",
-    "multi_manager",
-    "path_corner",
-    "player_weaponstrip",
-    "trigger_changelevel",
-    "trigger_hurt",
-    "trigger_multiple",
-    "trigger_once",
-    "trigger_push",
-    "trigger_relay",
-)
-
 
 # --------------------------------------------------------------------------- helpers
 
@@ -122,6 +76,62 @@ def map_info(obj, parents: dict | None = None) -> tuple[float, Vector]:
 
 def map_scale(obj) -> float:
     return map_info(obj)[0]
+
+
+def map_root(obj, parents: dict | None = None):
+    """The collection of the imported map the object belongs to, or None."""
+    if parents is None:
+        parents = collection_parents()
+    for collection in obj.users_collection:
+        while collection is not None:
+            if "goldimporter_map" in collection:
+                return collection
+            collection = parents.get(collection)
+    return None
+
+
+# --------------------------------------------------------------------------- definitions
+
+_definitions_cache: dict[tuple, fgd_reader.Fgd | None] = {}
+
+
+def _preference_fgds(context) -> list[str]:
+    addon = context.preferences.addons.get(__package__)
+    text = addon.preferences.fgd_paths if addon else ""
+    return [bpy.path.abspath(p.strip()) for p in text.split(";") if p.strip()]
+
+
+def definitions(context, obj=None) -> fgd_reader.Fgd | None:
+    """The entity definitions for an object's map (or the first imported map), read once.
+
+    None when no FGD file is known: the add-on then offers the classes in the scene.
+    """
+    root = map_root(obj) if obj is not None else None
+    if root is None:
+        root = next((c for c in bpy.data.collections if "goldimporter_map" in c), None)
+    paths = [p for p in str(root.get("goldimporter_fgd", "")).split(";") if p] if root is not None else []
+    for path in _preference_fgds(context):
+        if path not in paths:
+            paths.append(path)
+    stamps = []
+    for path in paths:
+        try:
+            stamps.append(os.path.getmtime(path))
+        except OSError:
+            stamps.append(None)
+    key = (tuple(paths), tuple(stamps))
+    if key not in _definitions_cache:
+        readable = [p for p, stamp in zip(paths, stamps, strict=True) if stamp is not None]
+        try:
+            _definitions_cache[key] = fgd_reader.read_fgd(readable) if readable else None
+        except (OSError, fgd_reader.FgdError):
+            _definitions_cache[key] = None
+    return _definitions_cache[key]
+
+
+def entity_class(context, obj):
+    found = definitions(context, obj)
+    return found.get(str(obj.get("classname", ""))) if found is not None else None
 
 
 def _number(value: float) -> str:
@@ -385,7 +395,8 @@ def _active_entity_changed(self, context):
 
 
 def _classname_search(self, context, edit_text):
-    names = set(COMMON_CLASSES)
+    found = definitions(context, context.active_object)
+    names = {c.name for c in found.point_classes()} if found is not None else set()
     names.update(str(obj["classname"]) for obj in scene_entities(context.scene))
     edit_text = edit_text.lower()
     return sorted(name for name in names if edit_text in name.lower())
@@ -447,6 +458,125 @@ class GOLDSRC_OT_remove_key(Operator):
         if not is_entity(obj) or self.key not in obj.keys() or self.key == "classname":
             return {"CANCELLED"}
         del obj[self.key]
+        return {"FINISHED"}
+
+
+def _flags_text(value: str, choices) -> str:
+    try:
+        bits = int(float(value))
+    except ValueError:
+        return value
+    names = [c.name for c in choices if c.value.isdigit() and bits & int(c.value)]
+    return ", ".join(names) if names else "none"
+
+
+def _active_key(context, key: str):
+    obj = context.active_object
+    if not is_entity(obj):
+        return obj, None
+    definition = entity_class(context, obj)
+    return obj, definition.keys.get(key.lower()) if definition is not None else None
+
+
+class GOLDSRC_OT_choose_value(Operator):
+    bl_idname = "goldsrc.choose_value"
+    bl_label = "Choose Value"
+    bl_description = "Pick this key's value from its entity definition"
+    bl_options = {"REGISTER", "UNDO"}
+
+    key: StringProperty()
+
+    def invoke(self, context, event):
+        obj, fgd_key = _active_key(context, self.key)
+        if fgd_key is None:
+            return {"CANCELLED"}
+        key = self.key
+        current = str(obj.get(key, ""))
+        flags = fgd_key.type == "flags"
+
+        def draw(menu, _context):
+            layout = menu.layout
+            for choice in fgd_key.choices:
+                if flags:
+                    try:
+                        on = bool(int(float(current or "0")) & int(choice.value))
+                    except ValueError:
+                        on = False
+                    icon = "CHECKBOX_HLT" if on else "CHECKBOX_DEHLT"
+                    op = layout.operator("goldsrc.toggle_flag", text=choice.name, icon=icon)
+                    op.key, op.bit = key, int(choice.value) if choice.value.isdigit() else 0
+                else:
+                    icon = "LAYER_ACTIVE" if choice.value == current else "BLANK1"
+                    op = layout.operator("goldsrc.set_key", text=f"{choice.name}  ({choice.value})", icon=icon)
+                    op.key, op.value, op.use_value = key, choice.value, True
+
+        context.window_manager.popup_menu(draw, title=fgd_key.label)
+        return {"FINISHED"}
+
+    def execute(self, context):
+        return {"FINISHED"}
+
+
+class GOLDSRC_OT_set_key(Operator):
+    bl_idname = "goldsrc.set_key"
+    bl_label = "Set Key"
+    bl_description = "Set this key of the active entity (to its default when added from the unset keys)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    key: StringProperty()
+    value: StringProperty()
+    use_value: BoolProperty(default=False, options={"HIDDEN"})
+
+    def execute(self, context):
+        obj, fgd_key = _active_key(context, self.key)
+        if not is_entity(obj) or not self.key or len(self.key.encode("utf-8")) > 63:
+            return {"CANCELLED"}
+        if self.use_value:
+            value = self.value
+        elif fgd_key is not None and fgd_key.type == "flags":
+            value = str(sum(int(c.value) for c in fgd_key.choices if c.default and c.value.isdigit()))
+        else:
+            value = fgd_key.default if fgd_key is not None else ""
+        obj[self.key] = value
+        return {"FINISHED"}
+
+
+class GOLDSRC_OT_toggle_flag(Operator):
+    bl_idname = "goldsrc.toggle_flag"
+    bl_label = "Toggle Flag"
+    bl_description = "Turn this flag of the active entity on or off"
+    bl_options = {"REGISTER", "UNDO"}
+
+    key: StringProperty()
+    bit: IntProperty()
+
+    def execute(self, context):
+        obj = context.active_object
+        if not is_entity(obj) or self.bit <= 0:
+            return {"CANCELLED"}
+        try:
+            bits = int(float(obj.get(self.key, "0")))
+        except ValueError:
+            bits = 0
+        obj[self.key] = str(bits ^ self.bit)
+        return {"FINISHED"}
+
+
+class GOLDSRC_OT_key_help(Operator):
+    bl_idname = "goldsrc.key_help"
+    bl_label = "Key Help"
+    bl_options = {"INTERNAL"}
+
+    key: StringProperty()
+
+    @classmethod
+    def description(cls, context, properties):
+        _obj, fgd_key = _active_key(context, properties.key)
+        if fgd_key is None:
+            return "No description"
+        return f"{fgd_key.label} ({fgd_key.name}, {fgd_key.type}): {fgd_key.help}"
+
+    def execute(self, context):
         return {"FINISHED"}
 
 
@@ -668,6 +798,13 @@ class GOLDSRC_OT_add_entity(Operator):
         obj.location = context.scene.cursor.location
         collection = _entities_collection(context)
         collection.objects.link(obj)
+        definition = entity_class(context, obj)
+        if definition is not None:
+            for key, value in definition.default_keys().items():
+                if key not in obj.keys() and len(key.encode("utf-8")) <= 63:
+                    obj[key] = value
+            if obj.type == "EMPTY":
+                show_definition(obj, definition, map_scale(obj))
         context.view_layer.update()
         write_keys(obj, keys_from_transform(obj))
         if kind in ("SPOT", "SUN"):
@@ -767,14 +904,43 @@ class GOLDSRC_PT_entity(_GoldSrcPanel, Panel):
         if obj.session_uid not in _seen:
             remember([obj])
         props = context.scene.goldsrc
+        definition = entity_class(context, obj)
         layout.prop(obj, '["classname"]', text="Class")
+        if definition is not None and definition.description:
+            layout.label(text=definition.description, icon="INFO")
         column = layout.column(align=True)
         for key in entity_keys(obj):
             if key == "classname":
                 continue
+            fgd_key = definition.keys.get(key.lower()) if definition is not None else None
             row = column.row(align=True)
-            row.prop(obj, f'["{bpy.utils.escape_identifier(key)}"]', text=key)
+            label = fgd_key.label if fgd_key is not None else key
+            if fgd_key is not None and fgd_key.choices:
+                row.label(text=label)
+                current = str(obj[key])
+                names = {c.value: c.name for c in fgd_key.choices}
+                if fgd_key.type == "flags":
+                    text = _flags_text(current, fgd_key.choices)
+                else:
+                    text = names.get(current, current)
+                row.operator("goldsrc.choose_value", text=text, icon="DOWNARROW_HLT").key = key
+            else:
+                row.prop(obj, f'["{bpy.utils.escape_identifier(key)}"]', text=label)
+            if fgd_key is not None and fgd_key.help:
+                row.operator("goldsrc.key_help", text="", icon="QUESTION", emboss=False).key = key
             row.operator("goldsrc.remove_key", text="", icon="X").key = key
+        if definition is not None:
+            unset = [k for k in definition.keys.values() if k.name not in obj.keys()]
+            if unset:
+                header, body = layout.panel(f"goldsrc_unset_{obj.session_uid}", default_closed=True)
+                header.label(text=f"Unset keys ({len(unset)})")
+                if body is not None:
+                    column = body.column(align=True)
+                    for fgd_key in unset:
+                        row = column.row(align=True)
+                        row.label(text=fgd_key.label)
+                        row.label(text=fgd_key.default)
+                        row.operator("goldsrc.set_key", text="", icon="ADD").key = fgd_key.name
         row = layout.row(align=True)
         row.prop(props, "new_key", text="")
         row.prop(props, "new_value", text="")
@@ -858,6 +1024,10 @@ classes = (
     GOLDSRC_PG_scene,
     GOLDSRC_OT_add_key,
     GOLDSRC_OT_remove_key,
+    GOLDSRC_OT_choose_value,
+    GOLDSRC_OT_set_key,
+    GOLDSRC_OT_toggle_flag,
+    GOLDSRC_OT_key_help,
     GOLDSRC_OT_apply_keys,
     GOLDSRC_OT_select_class,
     GOLDSRC_OT_find_entities,

@@ -49,6 +49,20 @@ After an import, the 3D view's sidebar (press N) has a **GoldSrc** tab:
   (triggers, clips) in one click. **Show Target Links** draws a line from each entity to its targets.
 - **Add GoldSrc Entity** (also in Add menu, Shift+A): a point entity or light at the 3D cursor.
 
+### Entity definitions (FGD)
+Like Hammer, the tools read the game's entity definitions from FGD files. The FGDs in the map's
+mod folder (and in `valve`) are found by themselves, such as Counter-Strike's
+`cstrike/halflife-cs.fgd`; more can be listed in the add-on's preferences (a mod's or an editor's
+FGD, separated by `;`). With them:
+- Add Entity offers the FGD's classes and fills in their default keys and flags.
+- The key table shows each key's name from the FGD, a menu for its choices and flags
+  (`spawnflags` as checkboxes), its help on the `?` button, and the class's keys not set yet.
+- Entities without a `model` key show the model of their class (`studio(...)`, or the default of
+  its `model` key, such as `hostage_entity`), and point entities are boxes of their class's size
+  and colour.
+
+Without an FGD, Add Entity offers the classes already in the scene.
+
 Changes stay in the .blend file: nothing is written back to the .bsp yet.
 
 ## Installation
