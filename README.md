@@ -70,8 +70,12 @@ FGD, separated by `;`). With them:
     solid modes, as in the game.
 
 For the full editor look with Half-Life, point the preferences at JACK's `halflife/halflife.fgd`:
-it names a model for every monster and item, and the icon sprites are then read from JACK's
-`sprites.pak` beside it.
+it names a model for every monster and item, and the icon sprites and tool textures are then
+read from JACK's `sprites.pak` and `zhlt.wad` beside it.
+
+Tool textures (trigger, clip, origin and the like) are only taken from a `zhlt.wad` or from the
+folders of an FGD listed in the preferences, never from the map or the game's WADs: Valve's maps
+and `xeno.wad` hold joke pictures under those names. Without one, they are drawn plain magenta.
 
 Without an FGD, Add Entity offers the classes already in the scene.
 

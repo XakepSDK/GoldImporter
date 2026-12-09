@@ -134,3 +134,43 @@ def test_read_pak_and_find_in_paks(tmp_path):
     assert find_in_paks([str(tmp_path)], "sprites/other.spr") is None
     (tmp_path / "bad.pak").write_bytes(b"PACK" + struct.pack("<ii", 999, 64))
     assert read_pak(str(tmp_path / "bad.pak")) == {}
+
+
+def _tool_map(game):
+    with open(game.map_path, "wb") as file:
+        file.write(fx.make_map(extra_textures=[fx.Texture("AAATRIGGER", 16, 16)]))
+    return _bsp(game)
+
+
+def test_tool_textures_never_come_from_game_wads(game):
+    # Half-Life's xeno.wad holds a face as "aaatrigger": a game WAD's tool name is not the tool.
+    joke = fx.Texture("aaatrigger", 16, 16, fx.pattern(16, 16), fx.make_palette(9))
+    valve = os.path.dirname(game.wad_path)
+    with open(os.path.join(valve, "xeno.wad"), "wb") as file:
+        file.write(fx.build_wad([joke]))
+    with open(game.wad_path, "wb") as file:
+        file.write(fx.build_wad([fx.WADWALL, joke]))
+    parsed = _tool_map(game)
+    assert textures.TextureResolver(parsed, game.map_path).find(parsed.textures[-1]) is None
+
+
+def test_tool_textures_from_zhlt_wad_or_an_editors_folder(game, tmp_path):
+    tool = fx.Texture("aaatrigger", 16, 16, fx.pattern(16, 16), fx.make_palette(4))
+    parsed = _tool_map(game)
+    editor = tmp_path / "editor"
+    editor.mkdir()
+    (editor / "tools.wad").write_bytes(fx.build_wad([tool]))
+    found = textures.TextureResolver(parsed, game.map_path, tool_folders=[str(editor)]).find(parsed.textures[-1])
+    assert found.origin == "tools.wad"
+    with open(os.path.join(os.path.dirname(game.wad_path), "ZHLT.WAD"), "wb") as file:
+        file.write(fx.build_wad([tool]))
+    assert textures.TextureResolver(parsed, game.map_path).find(parsed.textures[-1]).origin == "ZHLT.WAD"
+
+
+def test_tool_textures_embedded_in_the_map_are_not_used(game):
+    joke = fx.Texture("aaatrigger", 16, 16, fx.pattern(16, 16), fx.make_palette(9))
+    with open(game.map_path, "wb") as file:
+        file.write(fx.make_map(extra_textures=[joke]))
+    parsed = _bsp(game)
+    assert parsed.textures[-1].embedded
+    assert textures.TextureResolver(parsed, game.map_path).find(parsed.textures[-1]) is None

@@ -18,13 +18,13 @@ from .entities import set_entity_keys
 from .fgd import Fgd, FgdError, find_fgds, read_fgd
 from .gamefiles import mod_folders
 from .lightmap import Atlas, build_atlas
-from .textures import TextureResolver
+from .textures import TOOL_TEXTURES, TextureResolver
 from .wad import WadError, decode_miptex
 
 # Faces with these textures are never drawn by the engine.
 SKIPPED_TEXTURES = {"sky"}
 # Compiler tool textures: they live in zhlt.wad, which the game does not ship.
-TOOL_TEXTURES = {"aaatrigger", "clip", "origin", "null", "skip", "hint", "bevel", "solidhint", "bevelhint"}
+# (TOOL_TEXTURES, from .textures)
 # Tool textures an editor's 3D view draws half see-through, by texture name (any entity).
 TRANSLUCENT_TEXTURES = {"aaatrigger", "clip", "origin", "hint", "skip", "bevel", "trigger"}
 TRANSLUCENT_ALPHA = 0.5
@@ -133,7 +133,7 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
     skipped = SKIPPED_TEXTURES
     materials: list[bpy.types.Material | None] = []
     if options.create_materials:
-        resolver = TextureResolver(bsp, filepath, options.texture_folders)
+        resolver = TextureResolver(bsp, filepath, options.texture_folders, _editor_folders(options.fgd_paths))
         materials = _create_materials(bsp, resolver, options, result, map_name, lightmap_image)
         result.missing_wads = resolver.missing_wads
         if sky_image is not None and options.sky_faces:
@@ -446,6 +446,20 @@ def _render_material(base: bpy.types.Material, mode: int, amount: float) -> bpy.
     else:
         alpha.default_value *= amount
     return material
+
+
+def _editor_folders(fgd_paths: list[str]) -> list[str]:
+    """The folders of FGDs given by hand (an editor's, such as JACK's halflife/halflife.fgd)
+    and the folders above them, where editors keep their zhlt.wad and sprites.pak."""
+    folders = []
+    for path in fgd_paths:
+        if not path:
+            continue
+        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        for candidate in (folder, os.path.dirname(folder)):
+            if candidate and candidate not in folders:
+                folders.append(candidate)
+    return folders
 
 
 def _fgd_sequences(bsp: Bsp, definitions: Fgd | None) -> dict[int, int]:
