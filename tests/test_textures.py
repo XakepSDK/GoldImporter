@@ -174,3 +174,22 @@ def test_tool_textures_embedded_in_the_map_are_not_used(game):
     parsed = _bsp(game)
     assert parsed.textures[-1].embedded
     assert textures.TextureResolver(parsed, game.map_path).find(parsed.textures[-1]) is None
+
+
+def test_find_editor_files(tmp_path):
+    from goldimporter.editorfiles import find_editor_files
+
+    game = tmp_path / "halflife"
+    game.mkdir()
+    for name in ("halflife-op4.fgd", "zhlt.fgd", "halflife.fgd"):
+        (game / name).write_text("")
+    (game / "ZHLT.WAD").write_bytes(b"")
+    (tmp_path / "sprites.pak").write_bytes(b"")
+    found = find_editor_files(str(tmp_path))
+    # Half-Life's and the compiler's FGDs, not those of other games.
+    assert [os.path.basename(p) for p in found.fgds] == ["halflife.fgd", "zhlt.fgd"]
+    assert [os.path.basename(p) for p in found.tool_wads] == ["ZHLT.WAD"]
+    assert [os.path.basename(p) for p in found.paks] == ["sprites.pak"]
+    assert set(found.folders) == {str(game), str(tmp_path)}
+    assert found.summary() == "halflife.fgd, zhlt.fgd, ZHLT.WAD, sprites.pak"
+    assert find_editor_files(str(tmp_path / "nowhere")).summary() == ""

@@ -527,3 +527,47 @@ def test_model_in_a_render_mode_is_see_through(fgd_game, blender):
     alpha = shader.inputs["Alpha"]
     value = alpha.links[0].from_node.inputs[1].default_value if alpha.is_linked else alpha.default_value
     assert value == pytest.approx(51 / 255)
+
+
+def test_editor_folder_gives_fgd_tool_textures_and_icons(fgd_game, blender, tmp_path):
+    from goldimporter import importer
+
+    editor = tmp_path / "jack"
+    (editor / "halflife").mkdir(parents=True)
+    (editor / "halflife" / "halflife.fgd").write_text(EDITOR_FGD)
+    tool = fx.Texture("aaatrigger", 16, 16, fx.pattern(16, 16), fx.make_palette(4))
+    (editor / "halflife" / "zhlt.wad").write_bytes(fx.build_wad([tool]))
+    spr = fx.build_spr(16, 16, bytes([200] * 256), [(i, i, i) for i in range(256)], texture_format=3)
+    (editor / "sprites.pak").write_bytes(_pak({"sprites/packed.spr": spr}))
+    os.remove(os.path.join(os.path.dirname(fgd_game.maps), "test.fgd"))
+    entities = fx.make_entities(fx.WAD_PATH_KEY) + [{"classname": "info_packed", "origin": "16 0 0"}]
+    with open(fgd_game.map_path, "wb") as file:
+        file.write(fx.make_map(extra_textures=[fx.Texture("AAATRIGGER", 16, 16)], entities=entities))
+    options = importer.ImportOptions(import_point_entities=True, editor_folder=str(editor))
+    result = importer.import_bsp(blender.context, fgd_game.map_path, options)
+    assert [os.path.basename(p) for p in result.fgd_files] == ["halflife.fgd"]
+    trigger = blender.data.materials["test/AAATRIGGER"]
+    sources = {n.image.get("goldimporter_source") for n in trigger.node_tree.nodes if n.type == "TEX_IMAGE"}
+    assert "zhlt.wad" in sources
+    icon = _entity(blender, "info_packed")
+    assert icon.type == "MESH" and len(icon.data.vertices) == 4
+
+
+@pytest.mark.parametrize("folder", ["", "nowhere", "editor"])
+def test_import_dialog_draws_without_errors(blender, tmp_path, folder):
+    from types import SimpleNamespace
+
+    import goldimporter
+
+    if folder == "editor":
+        (tmp_path / "zhlt.wad").write_bytes(b"")
+    preferences = SimpleNamespace(editor_folder=str(tmp_path / folder) if folder else "", wadpath="", fgd_paths="")
+    goldimporter.draw_game_data(_Stub(), preferences)
+    operator = SimpleNamespace(
+        layout=_Stub(),
+        create_materials=True,
+        shading="LIGHTMAP",
+        import_lights=True,
+        import_sky=True,
+    )
+    goldimporter.GOLDIMPORTER_OT_bsp.draw(operator, blender.context)

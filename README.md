@@ -69,15 +69,15 @@ FGD, separated by `;`). With them:
     0.2); glow and additive add light; `{` textures are cut out only in the colour, texture and
     solid modes, as in the game.
 
-For the full editor look with Half-Life, point the preferences at JACK's `halflife/halflife.fgd`:
-it names a model for every monster and item, and the icon sprites and tool textures are then
-read from JACK's `sprites.pak` and `zhlt.wad` beside it.
+For the full editor look, set **Level Editor Folder** to your JACK (or other editor) folder,
+either in the add-on's preferences or under **Game Data** at the top of the import dialog. The
+add-on finds the editor's `halflife.fgd` and `zhlt.fgd` (models for every monster and item),
+`zhlt.wad` (the trigger, clip and origin textures) and `sprites.pak` (entity icons) in it, and
+shows what it found. The WADs a map uses are found in its game folder by themselves, as editors do.
 
-Tool textures (trigger, clip, origin and the like) are only taken from a `zhlt.wad` or from the
-folders of an FGD listed in the preferences, never from the map or the game's WADs: Valve's maps
-and `xeno.wad` hold joke pictures under those names. Without one, they are drawn plain magenta.
-
-Without an FGD, Add Entity offers the classes already in the scene.
+Tool textures (trigger, clip, origin and the like) are only taken from a `zhlt.wad`, never from
+the map or the game's WADs: Valve's maps and `xeno.wad` hold joke pictures under those names.
+Without the editor folder they are drawn plain magenta.
 
 Changes stay in the .blend file: nothing is written back to the .bsp yet.
 

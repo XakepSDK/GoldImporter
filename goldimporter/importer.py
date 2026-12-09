@@ -14,6 +14,7 @@ from mathutils import Euler, Vector
 
 from . import models, scenery
 from .bsp import Bsp, BspError, read_bsp
+from .editorfiles import find_editor_files
 from .entities import set_entity_keys
 from .fgd import Fgd, FgdError, find_fgds, read_fgd
 from .gamefiles import mod_folders
@@ -55,6 +56,8 @@ class ImportOptions:
     texture_folders: list[str] = field(default_factory=list)
     # Entity definitions read besides those found in the map's mod folders.
     fgd_paths: list[str] = field(default_factory=list)
+    # A level editor's folder (JACK's, say): its FGDs, tool textures and icon sprites.
+    editor_folder: str = ""
 
 
 @dataclass
@@ -130,10 +133,14 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
         else:
             result.missing_files.append(f"gfx/env/{sky}*")
 
+    editor_files = find_editor_files(options.editor_folder)
+    fgd_paths = [*editor_files.fgds, *options.fgd_paths]
+    editor_folders = [*editor_files.folders, *_editor_folders(options.fgd_paths)]
+
     skipped = SKIPPED_TEXTURES
     materials: list[bpy.types.Material | None] = []
     if options.create_materials:
-        resolver = TextureResolver(bsp, filepath, options.texture_folders, _editor_folders(options.fgd_paths))
+        resolver = TextureResolver(bsp, filepath, options.texture_folders, editor_folders)
         materials = _create_materials(bsp, resolver, options, result, map_name, lightmap_image)
         result.missing_wads = resolver.missing_wads
         if sky_image is not None and options.sky_faces:
@@ -148,7 +155,7 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
     root = bpy.data.collections.new(map_name)
     context.scene.collection.children.link(root)
 
-    fgd_files, definitions = load_definitions(filepath, options.fgd_paths, result.missing_files)
+    fgd_files, definitions = load_definitions(filepath, fgd_paths, result.missing_files)
     root["goldimporter_fgd"] = ";".join(fgd_files)
     result.fgd_files = fgd_files
     result.collection = root
@@ -224,13 +231,11 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
             built: set[int] = set()
             # Icon sprites come with editors, not games: a missing one is not worth a warning.
             # Editors keep them beside their FGDs.
-            editor_folders = []
+            icon_folders = list(editor_folders)
             for path in fgd_files:
                 folder = os.path.dirname(path)
-                editor_folders += [folder, os.path.dirname(folder)]
-            icon_objects = scenery.add_sprites(
-                bsp, filepath, map_name, options, [], icons, built, editor_folders
-            )
+                icon_folders += [f for f in (folder, os.path.dirname(folder)) if f not in icon_folders]
+            icon_objects = scenery.add_sprites(bsp, filepath, map_name, options, [], icons, built, icon_folders)
             placed |= built
 
     lights = []
