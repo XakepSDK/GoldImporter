@@ -2,9 +2,9 @@
 ## GoldSrc (Half-Life 1) BSP importer for Blender
 
 A Blender add-on that imports GoldSrc BSP v30 maps (Half-Life, Counter-Strike 1.6 and other
-GoldSrc games) with their textures, baked lighting, lights and entities.
+GoldSrc games) with their textures, baked lighting, lights, entities and studio models (`.mdl`).
 
-Works with Blender 4.2 and later, and is tested on Blender 5.3.
+Made for Blender 5.3.
 
 *Forked from [stalker2106x/GoldImporter](https://github.com/stalker2106x/GoldImporter) by Maxime
 Martens, itself a GoldSrc fork of [blender_io_mesh_bsp](https://github.com/andyp123/blender_io_mesh_bsp/)
@@ -23,8 +23,33 @@ by Andrew Palmer.*
 - Imports `light`, `light_spot` and `light_environment` as Blender lights (colour, brightness,
   pitch, cone, target).
 - Imports point entities as empties, with every key as a custom property.
+- Places the studio models (`.mdl`) of point entities such as `env_model`, `cycler` and
+  `monster_furniture`, with their textures, body parts (`body` key) and skins (`skin` key).
+  Each model file is one mesh, shared by every entity that shows it. Models can also be
+  imported on their own: File > Import > GoldSrc Model (.mdl).
+- Sticks the map's decals (`infodecal`, from `decals.wad`) on the surfaces they lie on, lit by the
+  baked lighting under them.
+- Shows the map's sky box (`skyname`, from `gfx/env`) as the scene's world, and through the
+  map's sky faces.
+- Shows sprites (`env_sprite`, `env_glow`) as their first frame, facing the camera.
 - Lines up maps of a campaign at their level changes (matching `info_landmark`s).
 - Import several maps at once, or drag a `.bsp` file onto the 3D viewport.
+
+## Hammer-style tools
+After an import, the 3D view's sidebar (press N) has a **GoldSrc** tab:
+
+- **Object Properties**: the active entity's class and every key, editable, with keys added
+  and removed as in Hammer's key/value table. Moving or turning an entity updates its
+  `origin` and `angles` (turn off "Update Keys on Move" to edit them by hand), and **Apply Keys**
+  moves, turns and colours entities from their keys. **Targets** and **Callers** select what an
+  entity triggers and what triggers it.
+- **Entity Report**: every entity of the scene, searchable by any key value; click to select.
+- **Find Entities**: select entities by class, key and value, and frame them.
+- **Filter Control**: show or hide entities by class, like visgroups, and hide tool brushes
+  (triggers, clips) in one click. **Show Target Links** draws a line from each entity to its targets.
+- **Add GoldSrc Entity** (also in Add menu, Shift+A): a point entity or light at the 3D cursor.
+
+Changes stay in the .blend file: nothing is written back to the .bsp yet.
 
 ## Installation
 1. Download `goldimporter-<version>.zip` from the [releases](https://github.com/XakepSDK/GoldImporter/releases)
@@ -61,10 +86,56 @@ For colours as in the game, set Render Properties > Color Management > View Tran
 | Light Power | 1.0 | Multiplies the lights' power. |
 | Import Brush Entities | Off | Doors, triggers, func_wall and the like. |
 | Import Point Entities | Off | Empties for point entities. |
+| Import Models | On | Studio models (`.mdl`) of point entities, in a `<map>_models` collection, found in the same folders as WAD files. Missing ones are listed like missing textures. |
 | Stitch Level Changes | On | Move the map so its `trigger_changelevel` landmark lines up with an imported map's. |
+| Import Decals | On | One mesh (`<map>_decals`) holding the `infodecal`s, needs Create Materials. |
+| Import Sprites | On | `env_sprite` and `env_glow` as planes in `<map>_sprites`, needs Create Materials. |
+| Import Sky | On | The scene's world shows the map's sky box (maps with sky faces only). |
+| Keep Sky Faces | On | The sky faces stay in the world mesh and show the sky; off, they are left out. |
 
 Not imported: light styles other than the first (switchable and flickering lights show their
-default state only), decals, models (`.mdl`) and the sky box.
+default state only), decals and the sky box. Models of entities that name no model file
+themselves (`monster_scientist` and the like, whose model the game code chooses) are not
+placed.
+
+## Model import
+
+File > Import > GoldSrc Model (.mdl) imports one or more model files at the 3D cursor. Textures
+come from the model, or from the `<name>t.mdl` file beside it. Options: **Scale** (as for maps),
+**Body** and **Skin** (as the entity keys), **Pose** and **Sequence**, **Create Materials**.
+
+Models are posed in the first frame of their first sequence, as the game shows a model that is
+not animated (the bones' default pose, *Reference*, is the pose the model was built in: characters
+face -Y in it with their arms out). Sequences kept in sequence group files (`<name>01.mdl`) are not
+read; a model whose sequence lives there is shown in its reference pose. Models are lit by
+Blender's lights. Masked textures are alpha-tested; texture flags (chrome and others) are kept as
+custom properties of the materials, not drawn.
+default state only), decals sprayed during play (only the map's own `infodecal`s), sprite
+animation (the first frame is shown) and models (`.mdl`).
+
+### Decals
+A decal is drawn as in the game: one texel per map unit, centred on the surface nearest the
+entity (within 64 units), lined up with that surface's texture, and cut to the faces of its
+plane. `decals.wad` textures are masks: each texel's palette index is its opacity and
+palette colour 255 is the colour of the whole decal (measured on the `decals.wad` of Half-Life
+and Counter-Strike: palette entries 0 to 254 only hold a grey preview ramp). Decals on brush
+entities appear when the brush entities are imported.
+
+### Sky
+The six images are baked into one panorama (`sky_<name>`) for an Environment Texture. Their
+layout was measured from the real skies, whose edges join (turning right from `ft`: `lf`,
+`bk`, `rt`); which way `ft` faces is not documented, and was fitted to the sun of `des` and
+de_dust2's `light_environment`: `ft` looks along +X. The sky faces' material shows the sky to
+the camera only, so it neither hides the sky nor blocks Blender's lights.
+
+### Sprites
+Sprites are unlit planes. They turn towards the scene's active camera with a geometry-nodes
+modifier as the camera moves ("parallel" sprites lie in the view plane, "upright" ones turn
+about Z); "oriented" sprites keep their entity's `angles`. `rendermode` 3 (glow) and 5
+(additive) sprites, and sprites made for adding, add their light (black adds nothing);
+`renderamt` is their strength, or opacity for `rendermode` 1 and 2, and `rendercolor`
+(except `0 0 0`) tints them. `scale` sizes them. Named `env_sprite`s that do not start on are
+hidden, as they wait for a trigger in the game. Glows do not keep a fixed size on screen.
 
 ## Development
 
@@ -72,14 +143,19 @@ default state only), decals, models (`.mdl`) and the sky box.
 python -m venv .venv
 .venv/bin/pip install "bpy==5.3.*" pytest ruff   # bpy (Blender as a module) needs Python 3.13
 .venv/bin/python -m pytest          # the tests build small maps and WADs of their own
-GOLDSRC_DIR=/path/to/Half-Life .venv/bin/python -m pytest   # also import de_dust2, c1a0, crossfire
+GOLDSRC_DIR=/path/to/Half-Life .venv/bin/python -m pytest   # also import de_dust2, c1a0, crossfire and models
+GOLDSRC_DIR=/path/to/Half-Life .venv/bin/python -m pytest   # also the game's maps, skies and sprites
 .venv/bin/ruff check .
 python tools/build.py               # dist/goldimporter-<version>.zip
 ```
 
-`goldimporter/bsp.py`, `wad.py`, `textures.py` and `lightmap.py` read the files and need no
-Blender; `importer.py` builds the Blender data and `__init__.py` holds the operator. CI runs the
-tests on Blender 4.2 and 5.3 and attaches the zip to a release when a `v*` tag is pushed.
+`goldimporter/bsp.py`, `wad.py`, `textures.py`, `lightmap.py` and `mdl.py` read the files and
+need no Blender; `importer.py` and `models.py` build the Blender data, `__init__.py` and
+`mdl_operator.py` hold the operators. CI runs the
+`goldimporter/bsp.py`, `wad.py`, `textures.py`, `lightmap.py`, `decals.py`, `sky.py`, `spr.py`
+and `gamefiles.py` read the files and need no Blender; `importer.py` builds the Blender data
+(`scenery.py` the decals, sky and sprites) and `__init__.py` holds the operator. CI runs the
+tests on Blender 5.3 and attaches the zip to a release when a `v*` tag is pushed.
 
 ## License
 GPL-3.0-or-later.

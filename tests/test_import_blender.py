@@ -10,8 +10,6 @@ import pytest
 
 pytestmark = [
     pytest.mark.usefixtures("blender"),
-    # Material.use_nodes is deprecated from Blender 5.0; the add-on still sets it for Blender 4.x.
-    pytest.mark.filterwarnings("ignore:'Material.use_nodes' is expected to be removed:DeprecationWarning"),
 ]
 
 SCALE = 0.03125

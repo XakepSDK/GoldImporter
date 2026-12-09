@@ -13,7 +13,7 @@
 #  You should have received a copy of the GNU General Public License
 #  along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-"""Import GoldSrc (Half-Life 1) BSP v30 maps into Blender.
+"""Import GoldSrc (Half-Life 1) BSP v30 maps and studio models into Blender.
 
 Forked from Maxime Martens' GoldImporter, itself forked from Andrew Palmer's
 blender_io_mesh_bsp (with contributions from Ian Cunningham).
@@ -22,10 +22,29 @@ blender_io_mesh_bsp (with contributions from Ian Cunningham).
 if "bpy" in locals():
     import importlib
 
-    for _module in (bsp, wad, textures, lightmap, importer):  # noqa: F821
+    for _module in (  # noqa: F821
+        bsp, wad, textures, lightmap, entities, gamefiles, mdl, models,
+        decals, sky, spr, scenery, importer, mdl_operator, editor,
+    ):
         importlib.reload(_module)
 else:
-    from . import bsp, importer, lightmap, textures, wad  # noqa: F401
+    from . import (  # noqa: F401
+        bsp,
+        decals,
+        editor,
+        entities,
+        gamefiles,
+        importer,
+        lightmap,
+        mdl,
+        mdl_operator,
+        models,
+        scenery,
+        sky,
+        spr,
+        textures,
+        wad,
+    )
 
 import os
 import time
@@ -128,19 +147,41 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
         description="Import point entities as empties, with their keys as custom properties",
         default=False,
     )
+    import_models: BoolProperty(
+        name="Import Models",
+        description="Place the studio models (.mdl) that point entities such as env_model and cycler show",
+        default=True,
+    )
     stitch_changelevel: BoolProperty(
         name="Stitch Level Changes",
         description="Move the map so its trigger_changelevel lines up with an already imported map",
         default=True,
     )
 
+    import_decals: BoolProperty(
+        name="Import Decals",
+        description="Stick the infodecal entities' decals (from decals.wad) on the nearest surface",
+        default=True,
+    )
+    import_sky: BoolProperty(
+        name="Import Sky",
+        description="Make the scene's world show the map's sky box (the worldspawn's skyname, from gfx/env)",
+        default=True,
+    )
+    sky_faces: BoolProperty(
+        name="Keep Sky Faces",
+        description="Keep the map's sky faces, showing the sky behind them, instead of leaving them out",
+        default=True,
+    )
+    import_sprites: BoolProperty(
+        name="Import Sprites",
+        description="Show env_sprite and env_glow entities' sprites (.spr) as planes facing the camera",
+        default=True,
+    )
+
     def invoke(self, context, event):
         # From a drag and drop the path is set already: confirm in a popup.
-        # (ImportHelper.invoke_popup does the same, but not in every 4.x release.)
-        if self.properties.is_property_set("filepath"):
-            return context.window_manager.invoke_props_dialog(self, confirm_text="Import", title=self.filepath)
-        context.window_manager.fileselect_add(self)
-        return {"RUNNING_MODAL"}
+        return self.invoke_popup(context)
 
     def map_paths(self) -> list[str]:
         directory = self.directory or os.path.dirname(self.filepath)
@@ -170,6 +211,11 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
             import_brush_entities=self.import_brush_entities,
             import_point_entities=self.import_point_entities,
             stitch_changelevel=self.stitch_changelevel,
+            import_models=self.import_models,
+            import_decals=self.import_decals,
+            import_sky=self.import_sky,
+            sky_faces=self.sky_faces,
+            import_sprites=self.import_sprites,
             texture_folders=[bpy.path.abspath(folder)] if folder else [],
         )
 
@@ -184,7 +230,9 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
             imported += 1
             print(
                 f"goldimporter: {path}: {result.objects} meshes, {result.lights} lights, "
-                f"{result.entities} entities in {time.perf_counter() - start:.2f} s"
+                f"{result.entities} entities, {result.models} models, {result.decals} decals, "
+                f"{result.sprites} sprites "
+                f"in {time.perf_counter() - start:.2f} s"
             )
             if result.missing_wads:
                 self.report({"WARNING"}, f"{result.map_name}: WAD files not found: {', '.join(result.missing_wads)}")
@@ -196,6 +244,18 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
                     f"{result.map_name}: {len(result.missing_textures)} textures not found "
                     f"(magenta): {shown}{f' and {more} more' if more > 0 else ''}",
                 )
+            if result.missing_models:
+                shown = ", ".join(result.missing_models[:8])
+                more = len(result.missing_models) - 8
+                self.report(
+                    {"WARNING"},
+                    f"{result.map_name}: {len(result.missing_models)} models not found or unreadable: "
+                    f"{shown}{f' and {more} more' if more > 0 else ''}",
+                )
+            if result.missing_files:
+                self.report({"WARNING"}, f"{result.map_name}: files not found: {', '.join(result.missing_files)}")
+        if imported:
+            editor.refresh_classes(context.scene)
         return {"FINISHED"} if imported else {"CANCELLED"}
 
     def draw(self, context):
@@ -217,7 +277,16 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
         row.prop(self, "light_power")
         layout.prop(self, "import_brush_entities")
         layout.prop(self, "import_point_entities")
+        layout.prop(self, "import_models")
         layout.prop(self, "stitch_changelevel")
+        column = layout.column()
+        column.enabled = self.create_materials
+        column.prop(self, "import_decals")
+        column.prop(self, "import_sprites")
+        layout.prop(self, "import_sky")
+        row = layout.row()
+        row.enabled = self.import_sky and self.create_materials
+        row.prop(self, "sky_faces")
 
 
 class GOLDIMPORTER_FH_bsp(FileHandler):
@@ -231,7 +300,7 @@ class GOLDIMPORTER_FH_bsp(FileHandler):
         return poll_file_object_drop(context)
 
 
-classes = (GoldImporterPreferences, GOLDIMPORTER_OT_bsp, GOLDIMPORTER_FH_bsp)
+classes = (GoldImporterPreferences, GOLDIMPORTER_OT_bsp, GOLDIMPORTER_FH_bsp, *mdl_operator.classes)
 
 
 def menu_func(self, context):
@@ -242,9 +311,13 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.TOPBAR_MT_file_import.append(menu_func)
+    bpy.types.TOPBAR_MT_file_import.append(mdl_operator.menu_func)
+    editor.register()
 
 
 def unregister():
+    editor.unregister()
+    bpy.types.TOPBAR_MT_file_import.remove(mdl_operator.menu_func)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

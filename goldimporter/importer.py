@@ -12,7 +12,9 @@ import bpy
 import numpy as np
 from mathutils import Euler, Vector
 
+from . import models, scenery
 from .bsp import Bsp, BspError, read_bsp
+from .entities import set_entity_keys
 from .lightmap import Atlas, build_atlas
 from .textures import TextureResolver
 from .wad import WadError, decode_miptex
@@ -39,6 +41,12 @@ class ImportOptions:
     import_brush_entities: bool = False
     import_point_entities: bool = False
     stitch_changelevel: bool = True
+    import_models: bool = True
+    import_decals: bool = True
+    import_sky: bool = True
+    # Keep the sky faces, showing the sky (else they are left out, as before).
+    sky_faces: bool = True
+    import_sprites: bool = True
     texture_folders: list[str] = field(default_factory=list)
 
 
@@ -49,8 +57,14 @@ class ImportResult:
     objects: int = 0
     lights: int = 0
     entities: int = 0
+    models: int = 0
+    missing_models: list[str] = field(default_factory=list)
+    decals: int = 0
+    sprites: int = 0
     missing_textures: list[str] = field(default_factory=list)
     missing_wads: list[str] = field(default_factory=list)
+    # Sprites, sky images and decal textures not found.
+    missing_files: list[str] = field(default_factory=list)
 
 
 class ImportError_(Exception):
@@ -99,11 +113,29 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
             lightmap_image.pixels.foreach_set(atlas.pixels)
             lightmap_image.pack()
 
+    sky_image = None
+    # Maps without sky faces never show the sky.
+    if options.import_sky and any(t is not None and t.name.lower() in SKIPPED_TEXTURES for t in bsp.textures):
+        sky_image, sky = scenery.load_sky(bsp, filepath)
+        if sky_image is not None:
+            scenery.set_world(context.scene, sky_image, sky)
+        else:
+            result.missing_files.append(f"gfx/env/{sky}*")
+
+    skipped = SKIPPED_TEXTURES
     materials: list[bpy.types.Material | None] = []
     if options.create_materials:
         resolver = TextureResolver(bsp, filepath, options.texture_folders)
         materials = _create_materials(bsp, resolver, options, result, map_name, lightmap_image)
         result.missing_wads = resolver.missing_wads
+        if sky_image is not None and options.sky_faces:
+            sky_faces = [i for i, t in enumerate(bsp.textures) if t is not None and t.name.lower() in skipped]
+            for i in sky_faces:
+                bpy.data.materials.remove(materials[i])
+            sky_material = scenery.sky_material(f"{map_name}/sky", sky_image)
+            for i in sky_faces:
+                materials[i] = sky_material
+            skipped = set()
 
     root = bpy.data.collections.new(map_name)
     context.scene.collection.children.link(root)
@@ -111,17 +143,46 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
 
     for index in wanted_models:
         entity = brush_entities.get(index)
-        obj = _build_model(bsp, index, map_name, materials, options, atlas)
+        obj = _build_model(bsp, index, map_name, materials, options, atlas, skipped)
         if obj is None:
             continue
+        if index == 0:
+            entity = bsp.worldspawn or None
         if entity is not None:
-            for key, value in entity.items():
-                obj[key] = value
+            set_entity_keys(obj, entity)
             # Brush entities with an origin brush are stored around their origin.
             if "origin" in entity:
                 obj.location = Vector(_vec3(entity["origin"])) * options.scale
         root.objects.link(obj)
         result.objects += 1
+
+    if options.import_decals and options.create_materials:
+        decals, result.decals = scenery.add_decals(
+            bsp,
+            filepath,
+            map_name,
+            brush_entities,
+            wanted_models,
+            SKIPPED_TEXTURES | TOOL_TEXTURES,
+            options,
+            atlas,
+            lightmap_image,
+            result.missing_files,
+        )
+        if decals is not None:
+            root.objects.link(decals)
+    if options.import_sprites and options.create_materials:
+        sprites = scenery.add_sprites(bsp, filepath, map_name, options, result.missing_files)
+        if sprites:
+            collection = bpy.data.collections.new(f"{map_name}_sprites")
+            root.children.link(collection)
+            for obj in sprites:
+                collection.objects.link(obj)
+            result.sprites = len(sprites)
+
+    placed: set[int] = set()
+    if options.import_models:
+        placed = models.add_map_models(bsp.entities, filepath, options, root, result, _entity_angles, _vec3)
 
     lights = []
     points = []
@@ -129,6 +190,15 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
     for entity in bsp.entities:
         classname = entity.get("classname", "")
         if entity.get("model", "").startswith("*") or "origin" not in entity:
+            continue
+        # Decals and sprites imported as objects of their own get no empty.
+        if options.create_materials and (
+            (options.import_decals and classname == "infodecal")
+            or (options.import_sprites and classname in scenery.SPRITE_CLASSES)
+        ):
+            continue
+        # Entities shown by their model get no empty either.
+        if id(entity) in placed:
             continue
         if classname in LIGHT_CLASSES:
             if options.import_lights:
@@ -191,8 +261,7 @@ def _entity_add(entity: dict[str, str], scale: float) -> bpy.types.Object:
     obj.empty_display_type = "ARROWS"
     obj.empty_display_size = 16 * scale
     obj.show_name = True
-    for key, value in entity.items():
-        obj[key] = value
+    set_entity_keys(obj, entity)
     return obj
 
 
@@ -246,13 +315,18 @@ def _light_add(entity: dict[str, str], options: ImportOptions, targets: dict) ->
                 direction = towards.normalized()
         obj.rotation_mode = "QUATERNION"
         obj.rotation_quaternion = direction.to_track_quat("-Z", "Y")
-    for key, value in entity.items():
-        obj[key] = value
+    set_entity_keys(obj, entity)
     return obj
 
 
 def _build_model(
-    bsp: Bsp, index: int, map_name: str, materials: list, options: ImportOptions, atlas: Atlas | None
+    bsp: Bsp,
+    index: int,
+    map_name: str,
+    materials: list,
+    options: ImportOptions,
+    atlas: Atlas | None,
+    skipped: set[str] = SKIPPED_TEXTURES,
 ) -> bpy.types.Object | None:
     model = bsp.models[index]
     local: dict[int, int] = {}
@@ -269,7 +343,7 @@ def _build_model(
             continue
         texinfo = bsp.texinfos[face.texinfo]
         texture = bsp.textures[texinfo.texture] if 0 <= texinfo.texture < len(bsp.textures) else None
-        if texture is not None and texture.name.lower() in SKIPPED_TEXTURES:
+        if texture is not None and texture.name.lower() in skipped:
             continue
         width = texture.width if texture and texture.width else 64
         height = texture.height if texture and texture.height else 64
@@ -386,8 +460,6 @@ def _new_material(
     material = bpy.data.materials.new(name)
     material.preview_render_type = "CUBE"
     material.use_backface_culling = True
-    if bpy.app.version < (5, 0, 0):
-        material.use_nodes = True  # always on, and deprecated, from Blender 5.0
     tree = material.node_tree
     tree.nodes.clear()
     output = tree.nodes.new("ShaderNodeOutputMaterial")
@@ -440,10 +512,7 @@ def _new_material(
     if image is not None and texture_name.startswith("{"):
         # Alpha-tested ("masked") textures: palette index 255 is see-through.
         tree.links.new(texture.outputs["Alpha"], shader.inputs["Alpha"])
-        if hasattr(material, "surface_render_method"):
-            material.surface_render_method = "DITHERED"
-        else:
-            material.blend_method = "CLIP"
+        material.surface_render_method = "DITHERED"
     return material
 
 
@@ -467,6 +536,8 @@ def _stitch(bsp: Bsp, map_name: str, root: bpy.types.Collection, options: Import
                 obj.location += offset
         print(f"goldimporter: moved {map_name} by {tuple(offset)} to join an imported map")
     root["goldimporter_map"] = map_name.lower()
+    root["goldimporter_scale"] = options.scale
+    root["goldimporter_offset"] = list(offset)
     root["goldimporter_landmarks"] = {name: list(position + offset) for name, position in landmarks.items()}
 
 
