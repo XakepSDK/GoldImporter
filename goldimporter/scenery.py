@@ -512,16 +512,34 @@ def _sprite_mesh(name: str, frame, sprite_type: int, size: float, roll: float) -
     return mesh
 
 
-def add_sprites(bsp: Bsp, map_path: str, map_name: str, options, missing: list[str]) -> list[bpy.types.Object]:
-    """Objects for env_sprite and env_glow entities showing a .spr's first frame."""
-    folders = mod_folders(map_path)
+def add_sprites(
+    bsp: Bsp,
+    map_path: str,
+    map_name: str,
+    options,
+    missing: list[str],
+    icons: dict[int, str] | None = None,
+    built: set[int] | None = None,
+    extra_folders: list[str] = (),
+) -> list[bpy.types.Object]:
+    """Objects for env_sprite and env_glow entities showing a .spr's first frame.
+
+    With ``icons`` (sprite paths by id of the entity dict), objects for those entities
+    instead, showing their class's icon sprite as an editor does.
+    """
+    folders = mod_folders(map_path) + [f for f in extra_folders if os.path.isdir(f)]
     sprites: dict[str, tuple | None] = {}
     materials: dict[tuple, bpy.types.Material] = {}
     objects = []
     for entity in bsp.entities:
-        if entity.get("classname") not in SPRITE_CLASSES or "origin" not in entity:
+        if icons is not None:
+            if id(entity) not in icons or "origin" not in entity:
+                continue
+            model = icons[id(entity)].replace("\\", "/")
+        elif entity.get("classname") not in SPRITE_CLASSES or "origin" not in entity:
             continue
-        model = entity.get("model", "").replace("\\", "/")
+        else:
+            model = entity.get("model", "").replace("\\", "/")
         if not model.lower().endswith(".spr"):
             continue
         key = model.lower()
@@ -580,4 +598,6 @@ def add_sprites(bsp: Bsp, map_path: str, map_name: str, options, missing: list[s
                 obj.hide_viewport = True
         set_entity_keys(obj, entity)
         objects.append(obj)
+        if built is not None:
+            built.add(id(entity))
     return objects

@@ -151,12 +151,15 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
     import_brush_entities: BoolProperty(
         name="Import Brush Entities",
         description="Import brush entities such as doors, triggers and func_wall",
-        default=False,
+        default=True,
     )
     import_point_entities: BoolProperty(
         name="Import Point Entities",
-        description="Import point entities as empties, with their keys as custom properties",
-        default=False,
+        description=(
+            "Import point entities: their model, icon sprite or a box of their class's size and colour, "
+            "with their keys as custom properties"
+        ),
+        default=True,
     )
     import_models: BoolProperty(
         name="Import Models",

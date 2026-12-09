@@ -413,12 +413,14 @@ def test_point_entities(game):
     assert sorted(o.name for o in entities.objects) == ["info_landmark", "info_player_start"]
     assert result.entities == 2
     start = bpy.data.objects["info_player_start"]
-    assert start.type == "EMPTY"
+    # Without entity definitions: Hammer's default 16-unit purple box.
+    assert start.type == "MESH" and len(start.data.vertices) == 8
+    assert start.data.vertices[0].co.x == pytest.approx(-8 * SCALE)
     assert tuple(start.rotation_euler) == pytest.approx((0, 0, pi / 2))
     assert tuple(start.location) == pytest.approx((-64 * SCALE, -64 * SCALE, 36 * SCALE))
     assert start["angles"] == "0 90 0"
-    # Lights and brush entities are not empties.
-    assert all(o.type == "EMPTY" for o in entities.objects)
+    # Lights and brush entities are elsewhere; every point entity here is a box.
+    assert all(o.type == "MESH" for o in entities.objects)
 
 
 def test_angle_key(game):

@@ -195,8 +195,15 @@ def test_point_entity_drawn_at_its_classes_size(fgd_game, blender):
 
     _import(bpy, fgd_game, import_models=False)
     start = _entity(bpy, "info_player_start")
-    assert start.empty_display_type == "CUBE"
-    assert start.empty_display_size == pytest.approx(36 * SCALE)
+    # No icon sprite file in the test game: a box of the class's size (16 16 72, centred).
+    assert start.type == "MESH"
+    xs, ys, zs = zip(*(tuple(v.co) for v in start.data.vertices), strict=True)
+    assert (min(zs), max(zs)) == pytest.approx((-36 * SCALE, 36 * SCALE))
+    assert (min(xs), max(xs)) == pytest.approx((-8 * SCALE, 8 * SCALE))
+    # info_target names no colour: Hammer's purple.
+    target = _entity(bpy, "info_target")
+    assert tuple(target.color[:3]) == pytest.approx((220 / 255, 30 / 255, 220 / 255))
+    assert target.material_slots[0].material.name.startswith("entity 220 30 220")
 
 
 def test_add_entity_fills_in_defaults(fgd_game, blender):
@@ -277,3 +284,81 @@ def test_panels_draw_without_errors(fgd_game, blender, classname):
     for panel in (editor.GOLDSRC_PT_entity, editor.GOLDSRC_PT_report, editor.GOLDSRC_PT_filters):
         holder = type("Holder", (), {"layout": _Stub()})()
         panel.draw(holder, blender.context)
+
+
+# --------------------------------------------------------------------------- the editor look
+
+
+def test_icon_sprite_from_the_fgd(fgd_game, blender):
+    mod = os.path.dirname(fgd_game.maps)
+    os.makedirs(os.path.join(mod, "sprites"), exist_ok=True)
+    palette = [(i, i, i) for i in range(256)]
+    with open(os.path.join(mod, "sprites", "x.spr"), "wb") as file:
+        file.write(fx.build_spr(16, 16, bytes([1] * 256), palette))
+    _import(blender, fgd_game)
+    start = _entity(blender, "info_player_start")
+    assert start.type == "MESH" and len(start.data.vertices) == 4  # the icon's quad
+    assert start["classname"] == "info_player_start" and "model" not in start
+
+
+def _door_map(game, **keys):
+    entities = fx.make_entities(fx.WAD_PATH_KEY)
+    door = next(e for e in entities if e["classname"] == "func_door")
+    door.update(keys)
+    with open(game.map_path, "wb") as file:
+        file.write(fx.make_map(entities=entities))
+
+
+def _door_material(bpy):
+    door = next(o for o in bpy.context.scene.objects if o.get("targetname") == "door1")
+    return door, door.material_slots[0].material
+
+
+def test_brush_entities_shown_by_default(game, blender):
+    assert blender.ops.goldimporter.bsp(filepath=game.map_path) == {"FINISHED"}
+    assert any(o.get("classname") == "func_door" for o in blender.context.scene.objects)
+
+
+def test_render_mode_texture_is_see_through(game, blender):
+    _door_map(game, rendermode="2", renderamt="102")
+    blender.ops.goldimporter.bsp(filepath=game.map_path)
+    door, material = _door_material(blender)
+    assert door.material_slots[0].link == "OBJECT"
+    assert material.surface_render_method == "BLENDED"
+    shader = next(n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    assert shader.inputs["Alpha"].default_value == pytest.approx(0.4)
+    # The world keeps its opaque material.
+    world = blender.data.objects["test_model_0"]
+    assert all(s.material is None or s.material.surface_render_method != "BLENDED" for s in world.material_slots)
+
+
+def test_render_amount_zero_stays_findable(game, blender):
+    _door_map(game, rendermode="2", renderamt="0")
+    blender.ops.goldimporter.bsp(filepath=game.map_path)
+    _door, material = _door_material(blender)
+    shader = next(n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    assert shader.inputs["Alpha"].default_value == pytest.approx(0.15)
+
+
+def test_render_mode_additive(game, blender):
+    _door_map(game, rendermode="5", renderamt="255")
+    blender.ops.goldimporter.bsp(filepath=game.map_path)
+    _door, material = _door_material(blender)
+    kinds = {n.type for n in material.node_tree.nodes}
+    assert {"ADD_SHADER", "BSDF_TRANSPARENT"} <= kinds
+
+
+def test_render_mode_colour(game, blender):
+    _door_map(game, rendermode="1", renderamt="255", rendercolor="255 0 0")
+    blender.ops.goldimporter.bsp(filepath=game.map_path)
+    _door, material = _door_material(blender)
+    shader = next(n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    assert tuple(shader.inputs["Emission Color"].default_value)[:3] == pytest.approx((1, 0, 0))
+    assert not shader.inputs["Emission Color"].is_linked
+
+
+def test_normal_render_mode_keeps_shared_materials(game, blender):
+    _door_map(game, rendermode="0")
+    blender.ops.goldimporter.bsp(filepath=game.map_path)
+    door, _material = _door_material(blender)
+    assert door.material_slots[0].link == "DATA"

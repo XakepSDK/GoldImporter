@@ -399,7 +399,7 @@ def test_no_sprites_without_the_option(game):
     result = _import(game, import_sprites=False, import_point_entities=True)
     bpy = _bpy()
     assert result.sprites == 0 and "test_sprites" not in bpy.data.collections
-    assert bpy.data.objects["env_sprite"].type == "EMPTY"
+    assert bpy.data.objects["env_sprite"].type == "MESH"  # a box, as an entity without a sprite
 
 
 # --------------------------------------------------------------------------- the operator
@@ -417,7 +417,8 @@ def test_operator_options_off(game):
     bpy = _bpy()
     _game(game, [_infodecal("10 20 1"), _sprite("sprites/glow.spr")])
     result = bpy.ops.goldimporter.bsp(
-        filepath=game.map_path, import_decals=False, import_sky=False, import_sprites=False
+        filepath=game.map_path, import_decals=False, import_sky=False, import_sprites=False,
+        import_point_entities=False,
     )
     assert result == {"FINISHED"}
     assert "test_decals" not in bpy.data.objects and "env_sprite" not in bpy.data.objects

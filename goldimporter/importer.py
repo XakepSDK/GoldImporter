@@ -144,6 +144,10 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
 
     root = bpy.data.collections.new(map_name)
     context.scene.collection.children.link(root)
+
+    fgd_files, definitions = load_definitions(filepath, options.fgd_paths, result.missing_files)
+    root["goldimporter_fgd"] = ";".join(fgd_files)
+    result.fgd_files = fgd_files
     result.collection = root
 
     for index in wanted_models:
@@ -151,6 +155,8 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
         obj = _build_model(bsp, index, map_name, materials, options, atlas, skipped)
         if obj is None:
             continue
+        if entity is not None and index != 0:
+            apply_render_mode(obj, entity, definitions)
         if index == 0:
             entity = bsp.worldspawn or None
         if entity is not None:
@@ -185,15 +191,29 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
                 collection.objects.link(obj)
             result.sprites = len(sprites)
 
-    fgd_files, definitions = load_definitions(filepath, options.fgd_paths, result.missing_files)
-    root["goldimporter_fgd"] = ";".join(fgd_files)
-    result.fgd_files = fgd_files
-
     placed: set[int] = set()
+    fgd_models = _fgd_models(bsp, definitions)
     if options.import_models:
         placed = models.add_map_models(
-            bsp.entities, filepath, options, root, result, _entity_angles, _vec3, _fgd_models(bsp, definitions)
+            bsp.entities, filepath, options, root, result, _entity_angles, _vec3, fgd_models
         )
+
+    # Point entities without a model show their class's icon sprite, as in an editor.
+    icon_objects = []
+    if options.import_point_entities and options.create_materials and definitions is not None:
+        icons = _fgd_icons(bsp, definitions, placed | set(fgd_models))
+        if icons:
+            built: set[int] = set()
+            # Icon sprites come with editors, not games: a missing one is not worth a warning.
+            # Editors keep them beside their FGDs.
+            editor_folders = []
+            for path in fgd_files:
+                folder = os.path.dirname(path)
+                editor_folders += [folder, os.path.dirname(folder)]
+            icon_objects = scenery.add_sprites(
+                bsp, filepath, map_name, options, [], icons, built, editor_folders
+            )
+            placed |= built
 
     lights = []
     points = []
@@ -216,6 +236,7 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
                 lights.append(_light_add(entity, options, targets))
         elif options.import_point_entities:
             points.append(_entity_add(entity, options.scale, definitions))
+    points = icon_objects + points
 
     if lights:
         collection = bpy.data.collections.new(f"{map_name}_lights")
@@ -299,6 +320,153 @@ def _fgd_models(bsp: Bsp, definitions: Fgd | None) -> dict[int, str]:
     return found
 
 
+# Render modes (the "rendermode" key): 0 normal, 1 colour, 2 texture, 3 glow, 4 solid, 5 additive.
+RENDER_COLOUR, RENDER_TEXTURE, RENDER_GLOW, RENDER_SOLID, RENDER_ADDITIVE = 1, 2, 3, 4, 5
+# A brush entity drawn at amount 0 is invisible in the game; it is kept faintly visible here,
+# so it can be found and selected.
+MIN_RENDER_AMOUNT = 0.15
+
+
+def apply_render_mode(obj: bpy.types.Object, entity: dict[str, str], definitions: Fgd | None) -> None:
+    """Draw a brush entity with its render mode and amount, as the game does (see-through, additive)."""
+    from .entities import finite_int
+
+    mode = finite_int(entity.get("rendermode", "0"))
+    if mode not in (RENDER_COLOUR, RENDER_TEXTURE, RENDER_GLOW, RENDER_ADDITIVE):
+        return
+    try:
+        amount = min(max(float(entity.get("renderamt", "255")), 0.0), 255.0) / 255.0
+    except ValueError:
+        amount = 1.0
+    amount = max(amount, MIN_RENDER_AMOUNT)
+    colour = _vec3(entity.get("rendercolor", "255 255 255"), (255.0, 255.0, 255.0))
+    rgba = (*(min(max(c, 0.0), 255.0) / 255.0 for c in colour), 1.0)
+    for slot in obj.material_slots:
+        if slot.material is None:
+            continue
+        key = f"{slot.material.name}|{mode}|{amount:.3f}|{rgba}"
+        material = next((m for m in bpy.data.materials if m.get("goldimporter_render") == key), None)
+        if material is None:
+            material = _render_material(slot.material, mode, amount, rgba)
+            material["goldimporter_render"] = key
+        slot.link = "OBJECT"
+        slot.material = material
+
+
+def _render_material(base: bpy.types.Material, mode: int, amount: float, rgba) -> bpy.types.Material:
+    material = base.copy()
+    material.name = f"{base.name} (render {mode})"
+    tree = material.node_tree
+    shader = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    output = next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if shader is None or output is None:
+        return material
+    material.surface_render_method = "BLENDED"
+    material.use_backface_culling = True
+
+    def colour_source():
+        """What the surface shows: the emission colour (lightmapped) or the base colour."""
+        for name in ("Emission Color", "Base Color"):
+            socket = shader.inputs[name]
+            if socket.is_linked:
+                return socket.links[0].from_socket
+        return None
+
+    if mode == RENDER_COLOUR:
+        for link in list(shader.inputs["Emission Color"].links) + list(shader.inputs["Base Color"].links):
+            tree.links.remove(link)
+        shader.inputs["Base Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+        shader.inputs["Emission Color"].default_value = rgba
+        shader.inputs["Emission Strength"].default_value = 1.0
+    if mode == RENDER_ADDITIVE:
+        # Added to what lies behind: shown as emission over a transparent surface.
+        source = colour_source()
+        if source is not None and not shader.inputs["Emission Color"].is_linked:
+            tree.links.new(source, shader.inputs["Emission Color"])
+            shader.inputs["Emission Strength"].default_value = 1.0
+        for link in list(shader.inputs["Base Color"].links):
+            tree.links.remove(link)
+        shader.inputs["Base Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+        shader.inputs["Emission Strength"].default_value *= amount
+        transparent = tree.nodes.new("ShaderNodeBsdfTransparent")
+        transparent.location = (shader.location.x, shader.location.y - 300)
+        add = tree.nodes.new("ShaderNodeAddShader")
+        add.location = (shader.location.x + 200, shader.location.y)
+        tree.links.new(transparent.outputs["BSDF"], add.inputs[0])
+        tree.links.new(shader.outputs["BSDF"], add.inputs[1])
+        tree.links.new(add.outputs["Shader"], output.inputs["Surface"])
+        return material
+    # Colour, texture and glow: see-through by the amount, times any alpha the texture has.
+    alpha = shader.inputs["Alpha"]
+    if alpha.is_linked:
+        multiply = tree.nodes.new("ShaderNodeMath")
+        multiply.operation = "MULTIPLY"
+        multiply.location = (shader.location.x - 200, shader.location.y - 400)
+        tree.links.new(alpha.links[0].from_socket, multiply.inputs[0])
+        multiply.inputs[1].default_value = amount
+        tree.links.new(multiply.outputs["Value"], alpha)
+    else:
+        alpha.default_value = amount
+    return material
+
+
+def _fgd_icons(bsp: Bsp, definitions: Fgd, skip: set[int]) -> dict[int, str]:
+    """Icon sprites of point entities whose class has one, by id of the entity dict."""
+    icons = {}
+    for entity in bsp.entities:
+        classname = entity.get("classname", "")
+        if id(entity) in skip or "origin" not in entity or classname in LIGHT_CLASSES:
+            continue
+        if entity.get("model") or classname in scenery.SPRITE_CLASSES or classname == "infodecal":
+            continue
+        entity_class = definitions.get(classname)
+        if entity_class is not None and entity_class.iconsprite:
+            icons[id(entity)] = entity_class.iconsprite
+    return icons
+
+
+# Hammer's colour for classes that name none.
+DEFAULT_ENTITY_COLOUR = (220, 30, 220)
+DEFAULT_ENTITY_SIZE = ((-8.0, -8.0, -8.0), (8.0, 8.0, 8.0))
+
+
+def entity_box_mesh(size, scale: float) -> bpy.types.Mesh:
+    """A box mesh spanning an entity class's size, shared by every entity of that size."""
+    low, high = size
+    key = f"{tuple(low)}{tuple(high)}@{scale:g}"
+    for mesh in bpy.data.meshes:
+        if mesh.get("goldimporter_box") == key:
+            return mesh
+    (x0, y0, z0), (x1, y1, z1) = (tuple(c * scale for c in low), tuple(c * scale for c in high))
+    corners = [(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
+    faces = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]
+    mesh = bpy.data.meshes.new("entity_box")
+    mesh.from_pydata(corners, [], faces)
+    mesh.update()
+    mesh["goldimporter_box"] = key
+    return mesh
+
+
+def entity_box_material(colour) -> bpy.types.Material:
+    """A flat material in an entity class's colour, shared by every class of that colour."""
+    key = "entity_box:{},{},{}".format(*colour)
+    for material in bpy.data.materials:
+        if material.get("goldimporter_box") == key:
+            return material
+    rgba = (*(c / 255.0 for c in colour), 1.0)
+    material = bpy.data.materials.new(f"entity {colour[0]} {colour[1]} {colour[2]}")
+    material.diffuse_color = rgba
+    tree = material.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    emission = tree.nodes.new("ShaderNodeEmission")
+    emission.inputs["Color"].default_value = rgba
+    emission.location = (-250, 0)
+    tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    material["goldimporter_box"] = key
+    return material
+
+
 def show_definition(obj: bpy.types.Object, entity_class, scale: float) -> None:
     """Draw a point entity as Hammer does: a box of its class's size and colour."""
     if entity_class is None:
@@ -312,16 +480,22 @@ def show_definition(obj: bpy.types.Object, entity_class, scale: float) -> None:
 
 
 def _entity_add(entity: dict[str, str], scale: float, definitions: Fgd | None = None) -> bpy.types.Object:
-    obj = bpy.data.objects.new(entity["classname"], None)
+    """A point entity as editors draw one without a model: a box of its class's size and colour."""
+    entity_class = definitions.get(entity["classname"]) if definitions is not None else None
+    size = entity_class.size if entity_class is not None and entity_class.size else DEFAULT_ENTITY_SIZE
+    colour = entity_class.color if entity_class is not None and entity_class.color else DEFAULT_ENTITY_COLOUR
+    mesh = entity_box_mesh(size, scale)
+    obj = bpy.data.objects.new(entity["classname"], mesh)
+    if not mesh.materials:
+        mesh.materials.append(None)
+    # The colour goes on the object's slot, so one box mesh serves every colour.
+    obj.material_slots[0].link = "OBJECT"
+    obj.material_slots[0].material = entity_box_material(colour)
+    obj.color = (*(c / 255.0 for c in colour), 1.0)
     obj.location = Vector(_vec3(entity["origin"])) * scale
     pitch, yaw, roll = _entity_angles(entity)
-    # GoldSrc pitch looks down when positive, as a positive rotation about Y does.
     obj.rotation_euler = Euler((radians(roll), radians(pitch), radians(yaw)), "XYZ")
-    obj.empty_display_type = "ARROWS"
-    obj.empty_display_size = 16 * scale
     obj.show_name = True
-    if definitions is not None:
-        show_definition(obj, definitions.get(entity["classname"]), scale)
     set_entity_keys(obj, entity)
     return obj
 
