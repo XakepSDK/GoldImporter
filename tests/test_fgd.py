@@ -616,3 +616,24 @@ def test_follow_view_without_a_window_does_nothing(blender):
     from goldimporter import editor
 
     assert editor.follow_view() > 0
+
+
+def test_maps_panel_lists_and_imports(game, blender):
+    from goldimporter import mapbrowser
+
+    # Without a folder set, the folder of an imported map is used.
+    blender.ops.goldimporter.bsp(filepath=game.map_path)
+    with open(os.path.join(game.maps, "other.bsp"), "wb") as file:
+        file.write(fx.make_map())
+    assert mapbrowser.game_folder(blender.context) == game.root
+    assert blender.ops.goldsrc.refresh_maps() == {"FINISHED"}
+    state = blender.context.window_manager.goldsrc_maps
+    assert [(m.mod, m.name) for m in state.maps] == [("mod", "other"), ("mod", "test")]
+    holder = type("Holder", (), {"layout": _Stub()})()
+    mapbrowser.GOLDSRC_PT_maps.draw(holder, blender.context)
+    before = len([c for c in blender.data.collections if "goldimporter_map" in c])
+    # The map already in the scene is refused; the other one comes in.
+    assert blender.ops.goldsrc.import_map(path=state.maps[1].path) == {"CANCELLED"}
+    state.index = 0
+    assert blender.ops.goldsrc.import_map() == {"FINISHED"}
+    assert len([c for c in blender.data.collections if "goldimporter_map" in c]) == before + 1

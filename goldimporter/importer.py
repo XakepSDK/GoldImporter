@@ -157,6 +157,7 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
 
     fgd_files, definitions = load_definitions(filepath, fgd_paths, result.missing_files)
     root["goldimporter_fgd"] = ";".join(fgd_files)
+    root["goldimporter_path"] = os.path.abspath(filepath)
     result.fgd_files = fgd_files
     result.collection = root
 

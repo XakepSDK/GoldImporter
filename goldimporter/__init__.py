@@ -24,7 +24,7 @@ if "bpy" in locals():
 
     for _module in (  # noqa: F821
         bsp, wad, textures, lightmap, entities, fgd, gamefiles, mdl, models,
-        decals, sky, spr, scenery, editorfiles, importer, mdl_operator, editor,
+        decals, sky, spr, scenery, editorfiles, importer, mdl_operator, editor, mapbrowser,
     ):
         importlib.reload(_module)
 else:
@@ -38,6 +38,7 @@ else:
         gamefiles,
         importer,
         lightmap,
+        mapbrowser,
         mdl,
         mdl_operator,
         models,
@@ -60,6 +61,14 @@ from bpy_extras.io_utils import ImportHelper, poll_file_object_drop
 class GoldImporterPreferences(AddonPreferences):
     bl_idname = __package__
 
+    game_folder: StringProperty(
+        name="Half-Life Folder",
+        description=(
+            "Half-Life's folder (steamapps/common/Half-Life): the Maps panel lists its maps. "
+            "Found by itself in a default Steam install or from a map you imported"
+        ),
+        subtype="DIR_PATH",
+    )
     editor_folder: StringProperty(
         name="Level Editor Folder",
         description=(
@@ -90,7 +99,8 @@ class GoldImporterPreferences(AddonPreferences):
 
 
 def draw_game_data(layout, preferences) -> None:
-    """The editor folder with what was found in it, then the advanced settings."""
+    """The game and editor folders with what was found in the latter, then advanced settings."""
+    layout.prop(preferences, "game_folder")
     layout.prop(preferences, "editor_folder")
     folder = bpy.path.abspath(preferences.editor_folder) if preferences.editor_folder else ""
     if folder:
@@ -374,9 +384,11 @@ def register():
     bpy.types.TOPBAR_MT_file_import.append(menu_func)
     bpy.types.TOPBAR_MT_file_import.append(mdl_operator.menu_func)
     editor.register()
+    mapbrowser.register()
 
 
 def unregister():
+    mapbrowser.unregister()
     editor.unregister()
     bpy.types.TOPBAR_MT_file_import.remove(mdl_operator.menu_func)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func)

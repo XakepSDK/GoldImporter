@@ -193,3 +193,18 @@ def test_find_editor_files(tmp_path):
     assert set(found.folders) == {str(game), str(tmp_path)}
     assert found.summary() == "halflife.fgd, zhlt.fgd, ZHLT.WAD, sprites.pak"
     assert find_editor_files(str(tmp_path / "nowhere")).summary() == ""
+
+
+def test_list_maps_and_game_folder_of(tmp_path):
+    from goldimporter.gamefiles import game_folder_of, list_maps
+
+    for mod, name in (("valve", "c1a0"), ("cstrike", "de_dust2"), ("cstrike", "cs_office")):
+        (tmp_path / mod / "maps").mkdir(parents=True, exist_ok=True)
+        (tmp_path / mod / "maps" / f"{name}.bsp").write_bytes(b"")
+    (tmp_path / "cstrike" / "maps" / "notes.txt").write_text("")
+    (tmp_path / "logs").mkdir()
+    found = list_maps(str(tmp_path))
+    assert [(m, n) for m, n, _ in found] == [("cstrike", "cs_office"), ("cstrike", "de_dust2"), ("valve", "c1a0")]
+    assert game_folder_of(found[0][2]) == str(tmp_path)
+    assert game_folder_of(str(tmp_path / "loose.bsp")) == ""
+    assert list_maps(str(tmp_path / "nowhere")) == []

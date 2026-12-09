@@ -114,3 +114,45 @@ def find_in_paks(folders: list[str], relative: str) -> tuple[str, bytes] | None:
                 if data is not None:
                     return path, data
     return None
+
+
+# Where Steam installs Half-Life by default, tried when no game folder is set.
+STEAM_GUESSES = (
+    r"C:\Program Files (x86)\Steam\steamapps\common\Half-Life",
+    r"C:\Program Files\Steam\steamapps\common\Half-Life",
+    "~/.steam/steam/steamapps/common/Half-Life",
+    "~/.local/share/Steam/steamapps/common/Half-Life",
+    "~/Library/Application Support/Steam/steamapps/common/Half-Life",
+)
+
+
+def guess_game_folder() -> str:
+    """Half-Life's folder in a default Steam install, or ""."""
+    for guess in STEAM_GUESSES:
+        path = os.path.expanduser(guess)
+        if os.path.isdir(path):
+            return path
+    return ""
+
+
+def game_folder_of(map_path: str) -> str:
+    """The Half-Life folder a map at <game>/<mod>/maps/<map>.bsp lies in, or ""."""
+    maps = os.path.dirname(os.path.abspath(map_path))
+    if os.path.basename(maps).lower() != "maps":
+        return ""
+    return os.path.dirname(os.path.dirname(maps))
+
+
+def list_maps(game_folder: str) -> list[tuple[str, str, str]]:
+    """Every map of a Half-Life folder: (mod folder, map name, path), by mod then name."""
+    found = []
+    if not game_folder or not os.path.isdir(game_folder):
+        return found
+    for _mod, mod_path in sorted(_listdir_lower(game_folder).items()):
+        maps = _listdir_lower(mod_path).get("maps") if os.path.isdir(mod_path) else None
+        if not maps or not os.path.isdir(maps):
+            continue
+        for lower, path in sorted(_listdir_lower(maps).items()):
+            if lower.endswith(".bsp") and os.path.isfile(path):
+                found.append((os.path.basename(mod_path), os.path.splitext(os.path.basename(path))[0], path))
+    return found

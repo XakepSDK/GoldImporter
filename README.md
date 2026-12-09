@@ -35,6 +35,13 @@ by Andrew Palmer.*
 - Lines up maps of a campaign at their level changes (matching `info_landmark`s).
 - Import several maps at once, or drag a `.bsp` file onto the 3D viewport.
 
+## Maps panel
+The 3D view's sidebar (press N), **GoldSrc** tab, lists every map of your Half-Life folder,
+from all its mods, with a search box: click the import button beside a map, no file browser
+needed. The folder is found by itself in a default Steam install or from a map imported
+before; otherwise paste its path into the panel's **Half-Life** field once. Maps can also be
+dragged from the system's file manager onto the 3D view.
+
 ## Hammer-style tools
 After an import, the 3D view's sidebar (press N) has a **GoldSrc** tab:
 
