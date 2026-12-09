@@ -1,4 +1,4 @@
-#  ***** GPL LICENSE BLOCK *****
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 #  This program is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU General Public License as published by
@@ -12,160 +12,239 @@
 #
 #  You should have received a copy of the GNU General Public License
 #  along with this program.  If not, see <http://www.gnu.org/licenses/>.
-#  All rights reserved.
-#  ***** GPL LICENSE BLOCK *****
 
-# addon information
-bl_info = {
-    "name": "Import GoldSrc BSP format",
-    "author": "Maxime Martens (forked from Andrew Palmer work with contributions from Ian Cunningham)",
-    "version": (1, 4),
-    "blender": (4, 0, 0),
-    "location": "File > Import > GoldSrc BSP v30 (.bsp)",
-    "description": "Import geometry and entities from a GoldSrc BSP v30 file.",
-    "wiki_url": "https://github.com/stalker2106x/GoldImporter",
-    "category": "Import",
-}
+"""Import GoldSrc (Half-Life 1) BSP v30 maps into Blender.
 
-# reload submodules if the addon is reloaded 
+Forked from Maxime Martens' GoldImporter, itself forked from Andrew Palmer's
+blender_io_mesh_bsp (with contributions from Ian Cunningham).
+"""
+
 if "bpy" in locals():
     import importlib
-    importlib.reload(bsp_importer)
+
+    for _module in (bsp, wad, textures, lightmap, importer):  # noqa: F821
+        importlib.reload(_module)
 else:
-    from . import bsp_importer
+    from . import bsp, importer, lightmap, textures, wad  # noqa: F401
 
-# imports
-import bpy, os, time
-from bpy.types import AddonPreferences, Operator, Panel;
-from bpy_extras.io_utils import ImportHelper
-from bpy.props import StringProperty, BoolProperty, EnumProperty, FloatProperty
-from bpy.types import Operator
+import os
+import time
 
-#
-# addon preferences
-#
+import bpy
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, StringProperty
+from bpy.types import AddonPreferences, FileHandler, Operator, OperatorFileListElement
+from bpy_extras.io_utils import ImportHelper, poll_file_object_drop
+
 
 class GoldImporterPreferences(AddonPreferences):
     bl_idname = __package__
 
     wadpath: StringProperty(
-        name="Extracted WAD Path",
-        subtype='DIR_PATH',
+        name="Extra texture folder",
+        description=(
+            "Optional folder with more WAD files, or with textures extracted from WADs as images "
+            "(one file per texture, named like the texture). The map's own mod folder and "
+            "Half-Life's valve folder are searched without this"
+        ),
+        subtype="DIR_PATH",
     )
 
     def draw(self, context):
-        layout = self.layout
-        layout.prop(self, "wadpath")
+        self.layout.prop(self, "wadpath")
 
-#
-# main
-#
 
-class GoldImporter(bpy.types.Operator, ImportHelper):
-    bl_idname       = "goldimporter.bsp"
-    bl_description  = "Import geometry from GoldSrc BSP v30 file format (.bsp)"
-    bl_label        = "Import BSP"
-    bl_options      = {'UNDO'}
+class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
+    """Import geometry, textures, lights and entities from a GoldSrc BSP v30 map"""
+
+    bl_idname = "goldimporter.bsp"
+    bl_label = "Import GoldSrc BSP"
+    bl_options = {"REGISTER", "UNDO", "PRESET"}
 
     filename_ext = ".bsp"
-    filter_glob: StringProperty(
-        default="*.bsp",
-        options={'HIDDEN'},
-    )
+    filter_glob: StringProperty(default="*.bsp", options={"HIDDEN"})
 
-    files: bpy.props.CollectionProperty(
-            type=bpy.types.PropertyGroup
-    )
-
-    brightness_adjust: FloatProperty(
-        name="Texture Brightness",
-        description="Adjust the brightness of imported textures.",
-        min=-1.0, max=1.0,
-        default=0.0,
-    )
+    # The file browser fills "directory" and one "files" entry per selected map.
+    # Both must be skipped when saving, or a later call reuses stale names.
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    files: CollectionProperty(type=OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
 
     scale: FloatProperty(
         name="Scale",
-        description="Adjust the size of the imported geometry.",
-        min=0.0, max=1.0,
-        soft_min=0.0, soft_max=1.0,
-        default=0.03125, # 1 Meter = 32 Quake units
+        description="Size of one map unit in Blender units (0.03125: 32 units are 1 m)",
+        min=0.0001,
+        max=10.0,
+        soft_min=0.001,
+        soft_max=1.0,
+        default=0.03125,
+        precision=5,
     )
-
+    shading: EnumProperty(
+        name="Shading",
+        description="How the imported map is lit",
+        items=(
+            ("LIGHTMAP", "Baked Lightmaps", "Unlit materials showing the map's baked lighting, as in the game"),
+            ("MATERIAL", "Blender Lights", "Plain textured materials, lit by Blender lights"),
+        ),
+        default="LIGHTMAP",
+    )
+    lightmap_brightness: FloatProperty(
+        name="Lightmap Brightness",
+        description="Strength of the baked lighting (the game draws lightmaps brighter than their stored values)",
+        min=0.0,
+        soft_max=8.0,
+        default=2.0,
+    )
+    brightness_adjust: FloatProperty(
+        name="Texture Brightness",
+        description="Add to the brightness of imported textures",
+        min=-1.0,
+        max=1.0,
+        default=0.0,
+    )
     create_materials: BoolProperty(
-        name="Create materials",
-        description="Import textures from the configured folder and apply to geometry.",
+        name="Create Materials",
+        description="Load the map's textures (from the BSP and its WAD files) into materials",
         default=True,
     )
-
     import_lights: BoolProperty(
-        name="Import all lights",
-        description="Create light objects in Blender from any light data in the BSP file.",
+        name="Import Lights",
+        description="Create Blender lights from light, light_spot and light_environment entities",
         default=True,
     )
-
+    light_power: FloatProperty(
+        name="Light Power",
+        description="Multiplies the power of imported lights",
+        min=0.0,
+        soft_max=100.0,
+        default=1.0,
+    )
     import_brush_entities: BoolProperty(
-        name="Import brush entities",
-        description="Import extra brush entities like triggers and other special brushes.",
+        name="Import Brush Entities",
+        description="Import brush entities such as doors, triggers and func_wall",
         default=False,
     )
-
     import_point_entities: BoolProperty(
-        name="Import point entities",
-        description="Import all point entities.",
+        name="Import Point Entities",
+        description="Import point entities as empties, with their keys as custom properties",
         default=False,
     )
-    
     stitch_changelevel: BoolProperty(
-        name="Stitch changelevel with existing",
-        description="Imported bsp will attempt to stitch its trigger_changelevel to match currently existing ones with appropriate name.",
+        name="Stitch Level Changes",
+        description="Move the map so its trigger_changelevel lines up with an already imported map",
         default=True,
     )
-    
+
+    def invoke(self, context, event):
+        # From a drag and drop the path is set already: confirm in a popup.
+        # (ImportHelper.invoke_popup does the same, but not in every 4.x release.)
+        if self.properties.is_property_set("filepath"):
+            return context.window_manager.invoke_props_dialog(self, confirm_text="Import", title=self.filepath)
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def map_paths(self) -> list[str]:
+        directory = self.directory or os.path.dirname(self.filepath)
+        names = [entry.name for entry in self.files if entry.name]
+        if names:
+            return [os.path.join(directory, name) for name in names]
+        if self.filepath and os.path.isfile(self.filepath):
+            return [self.filepath]
+        return []
+
     def execute(self, context):
-        time_start = time.time()
-        preferences = context.preferences.addons[__package__].preferences
-        options = {
-            'scale' : self.scale,
-            'brightness_adjust': self.brightness_adjust,
-            'scale': self.scale,
-            'create_materials': self.create_materials,
-            'import_lights': self.import_lights,
-            'import_brush_entities': self.import_brush_entities,
-            'import_point_entities': self.import_point_entities,
-            'stitch_changelevel': self.stitch_changelevel,
-        }
-        # Process BSP(s)
-        path = os.path.dirname(self.filepath)
-        print(path)
-        for entry in self.files:
-            entrypath = f"{path}/{entry.name}"
-            print(f"Importing file: {entrypath}")
-            bsp_importer.import_bsp(context, entrypath, preferences, options)
-        print("Elapsed time: %.2fs" % (time.time() - time_start))
-        return {'FINISHED'}
+        paths = self.map_paths()
+        if not paths:
+            self.report({"ERROR"}, "Select a .bsp map file to import")
+            return {"CANCELLED"}
+
+        addon = context.preferences.addons.get(__package__)
+        folder = addon.preferences.wadpath if addon else ""
+        options = importer.ImportOptions(
+            scale=self.scale,
+            shading=self.shading,
+            lightmap_brightness=self.lightmap_brightness,
+            brightness_adjust=self.brightness_adjust,
+            create_materials=self.create_materials,
+            import_lights=self.import_lights,
+            light_power=self.light_power,
+            import_brush_entities=self.import_brush_entities,
+            import_point_entities=self.import_point_entities,
+            stitch_changelevel=self.stitch_changelevel,
+            texture_folders=[bpy.path.abspath(folder)] if folder else [],
+        )
+
+        imported = 0
+        for path in paths:
+            start = time.perf_counter()
+            try:
+                result = importer.import_bsp(context, path, options)
+            except importer.ImportError_ as error:
+                self.report({"ERROR"}, str(error))
+                continue
+            imported += 1
+            print(
+                f"goldimporter: {path}: {result.objects} meshes, {result.lights} lights, "
+                f"{result.entities} entities in {time.perf_counter() - start:.2f} s"
+            )
+            if result.missing_wads:
+                self.report({"WARNING"}, f"{result.map_name}: WAD files not found: {', '.join(result.missing_wads)}")
+            if result.missing_textures:
+                shown = ", ".join(result.missing_textures[:8])
+                more = len(result.missing_textures) - 8
+                self.report(
+                    {"WARNING"},
+                    f"{result.map_name}: {len(result.missing_textures)} textures not found "
+                    f"(magenta): {shown}{f' and {more} more' if more > 0 else ''}",
+                )
+        return {"FINISHED"} if imported else {"CANCELLED"}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(self, "scale")
+        layout.prop(self, "create_materials")
+        column = layout.column()
+        column.enabled = self.create_materials
+        column.prop(self, "shading")
+        row = column.row()
+        row.enabled = self.shading == "LIGHTMAP"
+        row.prop(self, "lightmap_brightness")
+        column.prop(self, "brightness_adjust")
+        layout.prop(self, "import_lights")
+        row = layout.row()
+        row.enabled = self.import_lights
+        row.prop(self, "light_power")
+        layout.prop(self, "import_brush_entities")
+        layout.prop(self, "import_point_entities")
+        layout.prop(self, "stitch_changelevel")
 
 
-classes = (
-    GoldImporterPreferences,
-    GoldImporter,
-)
+class GOLDIMPORTER_FH_bsp(FileHandler):
+    bl_idname = "GOLDIMPORTER_FH_bsp"
+    bl_label = "GoldSrc BSP"
+    bl_import_operator = GOLDIMPORTER_OT_bsp.bl_idname
+    bl_file_extensions = ".bsp"
+
+    @classmethod
+    def poll_drop(cls, context):
+        return poll_file_object_drop(context)
+
+
+classes = (GoldImporterPreferences, GOLDIMPORTER_OT_bsp, GOLDIMPORTER_FH_bsp)
+
 
 def menu_func(self, context):
-    self.layout.operator(GoldImporter.bl_idname, text="GoldSrc BSP (.bsp)")
+    self.layout.operator(GOLDIMPORTER_OT_bsp.bl_idname, text="GoldSrc BSP (.bsp)")
 
 
 def register():
-    for c in classes:
-        bpy.utils.register_class(c)
+    for cls in classes:
+        bpy.utils.register_class(cls)
     bpy.types.TOPBAR_MT_file_import.append(menu_func)
 
 
 def unregister():
     bpy.types.TOPBAR_MT_file_import.remove(menu_func)
-    for c in classes:
-        bpy.utils.unregister_class(c)
-
-
-if __name__ == "__main__":
-    register()
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)

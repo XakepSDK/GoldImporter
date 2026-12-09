@@ -1,0 +1,493 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Builds Blender objects, materials and lights from a GoldSrc BSP map."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import dataclass, field
+from math import cos, radians, sin
+
+import bpy
+import numpy as np
+from mathutils import Euler, Vector
+
+from .bsp import Bsp, BspError, read_bsp
+from .lightmap import Atlas, build_atlas
+from .textures import TextureResolver
+from .wad import WadError, decode_miptex
+
+# Faces with these textures are never drawn by the engine.
+SKIPPED_TEXTURES = {"sky"}
+# Compiler tool textures: they live in zhlt.wad, which the game does not ship.
+TOOL_TEXTURES = {"aaatrigger", "clip", "origin", "null", "skip", "hint", "bevel", "solidhint", "bevelhint"}
+LIGHT_CLASSES = {"light", "light_spot", "light_environment"}
+MISSING_COLOUR = (1.0, 0.0, 1.0, 1.0)
+
+
+@dataclass
+class ImportOptions:
+    scale: float = 0.03125
+    # "LIGHTMAP": unlit materials with the map's baked lighting, as in the game.
+    # "MATERIAL": plain textured materials lit by Blender lights.
+    shading: str = "LIGHTMAP"
+    lightmap_brightness: float = 2.0
+    brightness_adjust: float = 0.0
+    create_materials: bool = True
+    import_lights: bool = True
+    light_power: float = 1.0
+    import_brush_entities: bool = False
+    import_point_entities: bool = False
+    stitch_changelevel: bool = True
+    texture_folders: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ImportResult:
+    map_name: str
+    collection: bpy.types.Collection | None = None
+    objects: int = 0
+    lights: int = 0
+    entities: int = 0
+    missing_textures: list[str] = field(default_factory=list)
+    missing_wads: list[str] = field(default_factory=list)
+
+
+class ImportError_(Exception):
+    """A map could not be imported; the message is for the user."""
+
+
+def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
+    if not os.path.isfile(filepath):
+        raise ImportError_(f"not a file: {filepath}")
+    map_name = os.path.splitext(os.path.basename(filepath))[0]
+    if bpy.data.collections.get(map_name):
+        raise ImportError_(f"a collection named {map_name!r} already exists; remove it to import again")
+    try:
+        bsp = read_bsp(filepath)
+    except (OSError, BspError) as error:
+        raise ImportError_(f"{os.path.basename(filepath)}: {error}") from error
+
+    if context.view_layer.objects.active and context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    result = ImportResult(map_name)
+    brush_entities: dict[int, dict[str, str]] = {}
+    for entity in bsp.entities:
+        model = entity.get("model", "")
+        if model.startswith("*") and model[1:].isdigit():
+            brush_entities[int(model[1:])] = entity
+    wanted_models = []
+    for index in range(len(bsp.models)):
+        entity = brush_entities.get(index)
+        if index != 0 and entity is not None:
+            if not options.import_brush_entities:
+                continue
+        wanted_models.append(index)
+
+    atlas = None
+    lightmap_image = None
+    if options.create_materials and options.shading == "LIGHTMAP":
+        faces = [
+            f
+            for m in wanted_models
+            for f in range(bsp.models[m].first_face, bsp.models[m].first_face + bsp.models[m].num_faces)
+        ]
+        atlas = build_atlas(bsp, bsp.lighting, faces)
+        if atlas is not None:
+            lightmap_image = bpy.data.images.new(f"{map_name}_lightmap", atlas.width, atlas.height, alpha=False)
+            lightmap_image.pixels.foreach_set(atlas.pixels)
+            lightmap_image.pack()
+
+    materials: list[bpy.types.Material | None] = []
+    if options.create_materials:
+        resolver = TextureResolver(bsp, filepath, options.texture_folders)
+        materials = _create_materials(bsp, resolver, options, result, map_name, lightmap_image)
+        result.missing_wads = resolver.missing_wads
+
+    root = bpy.data.collections.new(map_name)
+    context.scene.collection.children.link(root)
+    result.collection = root
+
+    for index in wanted_models:
+        entity = brush_entities.get(index)
+        obj = _build_model(bsp, index, map_name, materials, options, atlas)
+        if obj is None:
+            continue
+        if entity is not None:
+            for key, value in entity.items():
+                obj[key] = value
+            # Brush entities with an origin brush are stored around their origin.
+            if "origin" in entity:
+                obj.location = Vector(_vec3(entity["origin"])) * options.scale
+        root.objects.link(obj)
+        result.objects += 1
+
+    lights = []
+    points = []
+    targets = {e["targetname"]: e for e in bsp.entities if "targetname" in e and "origin" in e}
+    for entity in bsp.entities:
+        classname = entity.get("classname", "")
+        if entity.get("model", "").startswith("*") or "origin" not in entity:
+            continue
+        if classname in LIGHT_CLASSES:
+            if options.import_lights:
+                lights.append(_light_add(entity, options, targets))
+        elif options.import_point_entities:
+            points.append(_entity_add(entity, options.scale))
+
+    if lights:
+        collection = bpy.data.collections.new(f"{map_name}_lights")
+        root.children.link(collection)
+        for obj in lights:
+            collection.objects.link(obj)
+        result.lights = len(lights)
+    if points:
+        collection = bpy.data.collections.new(f"{map_name}_entities")
+        root.children.link(collection)
+        for obj in points:
+            collection.objects.link(obj)
+        result.entities = len(points)
+
+    _stitch(bsp, map_name, root, options)
+    return result
+
+
+def _vec3(text: str, default=(0.0, 0.0, 0.0)) -> tuple[float, float, float]:
+    try:
+        values = [float(v) for v in text.split()]
+    except ValueError:
+        return default
+    return tuple(values[:3]) if len(values) >= 3 else default
+
+
+def _float(entity: dict[str, str], key: str, default: float) -> float:
+    try:
+        return float(entity[key])
+    except (KeyError, ValueError):
+        return default
+
+
+def _entity_angles(entity: dict[str, str]) -> tuple[float, float, float]:
+    """Pitch, yaw and roll in degrees; "angle" -1 and -2 mean up and down."""
+    pitch, yaw, roll = _vec3(entity.get("angles", ""))
+    if "angle" in entity:
+        angle = _float(entity, "angle", 0.0)
+        if angle == -1:
+            pitch, yaw = -90.0, 0.0
+        elif angle == -2:
+            pitch, yaw = 90.0, 0.0
+        else:
+            yaw = angle
+    return pitch, yaw, roll
+
+
+def _entity_add(entity: dict[str, str], scale: float) -> bpy.types.Object:
+    obj = bpy.data.objects.new(entity["classname"], None)
+    obj.location = Vector(_vec3(entity["origin"])) * scale
+    pitch, yaw, roll = _entity_angles(entity)
+    # GoldSrc pitch looks down when positive, as a positive rotation about Y does.
+    obj.rotation_euler = Euler((radians(roll), radians(pitch), radians(yaw)), "XYZ")
+    obj.empty_display_type = "ARROWS"
+    obj.empty_display_size = 16 * scale
+    obj.show_name = True
+    for key, value in entity.items():
+        obj[key] = value
+    return obj
+
+
+def _light_add(entity: dict[str, str], options: ImportOptions, targets: dict) -> bpy.types.Object:
+    classname = entity["classname"]
+    # "_light" is "r g b" or "r g b brightness" (0-255 colour); old maps use "light".
+    values = []
+    for part in entity.get("_light", "").split():
+        try:
+            values.append(float(part))
+        except ValueError:
+            break
+    colour = (255.0, 255.0, 255.0)
+    brightness = _float(entity, "light", 200.0)
+    if len(values) >= 3:
+        colour = tuple(values[:3])
+        brightness = values[3] if len(values) >= 4 else max(values[:3])
+    elif len(values) == 1:
+        brightness = values[0]
+
+    kind = {"light_spot": "SPOT", "light_environment": "SUN"}.get(classname, "POINT")
+    data = bpy.data.lights.new(entity.get("targetname") or classname, kind)
+    data.color = [min(c, 255.0) / 255.0 for c in colour]
+    if kind == "SUN":
+        data.energy = brightness / 50.0 * options.light_power
+    else:
+        data.energy = brightness * options.light_power
+    if kind == "SPOT":
+        inner = _float(entity, "_cone", 10.0)
+        outer = _float(entity, "_cone2", 0.0)
+        if outer <= 0:
+            outer = max(inner, 1.0) + 10.0
+        inner = min(inner, outer)
+        data.spot_size = radians(min(outer * 2.0, 180.0))
+        data.spot_blend = 1.0 - inner / outer
+
+    obj = bpy.data.objects.new(entity.get("targetname") or classname, data)
+    obj.location = Vector(_vec3(entity["origin"])) * options.scale
+    if kind != "POINT":
+        # For lights the "pitch" key overrides "angles" and is positive upwards.
+        pitch, yaw, _roll = _entity_angles(entity)
+        pitch = _float(entity, "pitch", -pitch)
+        direction = Vector(
+            (cos(radians(pitch)) * cos(radians(yaw)), cos(radians(pitch)) * sin(radians(yaw)), sin(radians(pitch)))
+        )
+        # A spot light aimed at an entity points at it whatever its angles say.
+        target = targets.get(entity.get("target", ""))
+        if kind == "SPOT" and target is not None:
+            towards = Vector(_vec3(target["origin"])) - Vector(_vec3(entity["origin"]))
+            if towards.length > 0:
+                direction = towards.normalized()
+        obj.rotation_mode = "QUATERNION"
+        obj.rotation_quaternion = direction.to_track_quat("-Z", "Y")
+    for key, value in entity.items():
+        obj[key] = value
+    return obj
+
+
+def _build_model(
+    bsp: Bsp, index: int, map_name: str, materials: list, options: ImportOptions, atlas: Atlas | None
+) -> bpy.types.Object | None:
+    model = bsp.models[index]
+    local: dict[int, int] = {}
+    positions: list[tuple[float, float, float]] = []
+    polygons: list[list[int]] = []
+    uvs: list[tuple[float, float]] = []
+    light_uvs: list[tuple[float, float]] = []
+    material_of_face: list[int] = []
+    slots: dict[int, int] = {}
+
+    for face_index in range(model.first_face, model.first_face + model.num_faces):
+        face = bsp.faces[face_index]
+        if face.texinfo >= len(bsp.texinfos):
+            continue
+        texinfo = bsp.texinfos[face.texinfo]
+        texture = bsp.textures[texinfo.texture] if 0 <= texinfo.texture < len(bsp.textures) else None
+        if texture is not None and texture.name.lower() in SKIPPED_TEXTURES:
+            continue
+        width = texture.width if texture and texture.width else 64
+        height = texture.height if texture and texture.height else 64
+        # BSP faces wind clockwise seen from the front; Blender expects counter-clockwise.
+        indices = bsp.face_vertex_indices(face)[::-1]
+        if len(indices) < 3:
+            continue
+        polygon = []
+        for vertex in indices:
+            if vertex not in local:
+                local[vertex] = len(positions)
+                positions.append(bsp.vertices[vertex])
+            polygon.append(local[vertex])
+            x, y, z = bsp.vertices[vertex]
+            s, t = texinfo.s, texinfo.t
+            tex_s = x * s[0] + y * s[1] + z * s[2] + texinfo.s_offset
+            tex_t = x * t[0] + y * t[1] + z * t[2] + texinfo.t_offset
+            uvs.append((tex_s / width, -tex_t / height))
+            if atlas is not None:
+                light_uvs.append(atlas.uv(face_index, tex_s, tex_t))
+        polygons.append(polygon)
+        slot = slots.setdefault(texinfo.texture, len(slots))
+        material_of_face.append(slot)
+
+    if not polygons:
+        return None
+
+    name = f"{map_name}_model_{index}"
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(np.asarray(positions, dtype=np.float32) * options.scale, [], polygons)
+    uv_layer = mesh.uv_layers.new(name="UVMap")
+    uv_layer.data.foreach_set("uv", np.asarray(uvs, dtype=np.float32).reshape(-1))
+    if atlas is not None:
+        light_layer = mesh.uv_layers.new(name="Lightmap")
+        light_layer.data.foreach_set("uv", np.asarray(light_uvs, dtype=np.float32).reshape(-1))
+        mesh.uv_layers.active = uv_layer
+    mesh.polygons.foreach_set("material_index", np.asarray(material_of_face, dtype=np.int32))
+    for texture_index in sorted(slots, key=slots.get):
+        material = materials[texture_index] if texture_index < len(materials) else None
+        mesh.materials.append(material)
+    mesh.validate(clean_customdata=False)
+    mesh.update()
+    return bpy.data.objects.new(name, mesh)
+
+
+def _create_materials(
+    bsp: Bsp,
+    resolver: TextureResolver,
+    options: ImportOptions,
+    result: ImportResult,
+    map_name: str,
+    lightmap: bpy.types.Image | None,
+):
+    """One new material per texture of this map, named "<map>/<texture>".
+
+    Materials are never reused from an earlier import: the same name can stand for
+    other pixels (embedded textures), another lightmap or a texture missing then.
+    """
+    materials = []
+    for texture in bsp.textures:
+        if texture is None:
+            materials.append(None)
+            continue
+        image = _load_image(texture, resolver, options)
+        if image is None and texture.name.lower() not in SKIPPED_TEXTURES | TOOL_TEXTURES:
+            result.missing_textures.append(texture.name)
+        name = f"{map_name}/{texture.name}"
+        material = _new_material(name, texture.name, image, lightmap, options.lightmap_brightness)
+        materials.append(material)
+    return materials
+
+
+def _image_key(texture_name: str, data: bytes | str, brightness: float) -> str:
+    content = data.encode() if isinstance(data, str) else data
+    return f"{texture_name.lower()}:{hashlib.sha1(content).hexdigest()}:{brightness:.4f}"
+
+
+def _load_image(texture, resolver: TextureResolver, options: ImportOptions) -> bpy.types.Image | None:
+    """The texture's image, shared between imports only when its pixels are the same."""
+    source = resolver.find(texture)
+    if source is None:
+        return None
+    key = _image_key(texture.name, source.miptex or source.image_path, options.brightness_adjust)
+    for image in bpy.data.images:
+        if image.get("goldimporter_key") == key:
+            return image
+    if source.image_path:
+        image = bpy.data.images.load(source.image_path)
+        image.name = texture.name
+    else:
+        try:
+            width, height, pixels = decode_miptex(source.miptex, texture.name)
+        except WadError:
+            return None
+        if options.brightness_adjust:
+            pixels = pixels.reshape(-1, 4)
+            pixels[:, :3] = np.clip(pixels[:, :3] + options.brightness_adjust, 0.0, 1.0)
+            pixels = pixels.reshape(-1)
+        image = bpy.data.images.new(texture.name, width=width, height=height, alpha=True)
+        image.pixels.foreach_set(pixels)
+        image.pack()
+    image["goldimporter_key"] = key
+    image["goldimporter_source"] = source.origin
+    return image
+
+
+def _new_material(
+    name: str,
+    texture_name: str,
+    image: bpy.types.Image | None,
+    lightmap: bpy.types.Image | None,
+    lightmap_brightness: float,
+) -> bpy.types.Material:
+    material = bpy.data.materials.new(name)
+    material.preview_render_type = "CUBE"
+    material.use_backface_culling = True
+    if bpy.app.version < (5, 0, 0):
+        material.use_nodes = True  # always on, and deprecated, from Blender 5.0
+    tree = material.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    output.location = (300, 0)
+    shader = tree.nodes.new("ShaderNodeBsdfPrincipled")
+    shader.location = (0, 0)
+    shader.inputs["Roughness"].default_value = 1.0
+    if "Specular IOR Level" in shader.inputs:
+        shader.inputs["Specular IOR Level"].default_value = 0.0
+    tree.links.new(shader.outputs["BSDF"], output.inputs["Surface"])
+
+    if image is None:
+        material.diffuse_color = MISSING_COLOUR
+        shader.inputs["Base Color"].default_value = MISSING_COLOUR
+        material["goldimporter_missing"] = True
+        colour = None
+    else:
+        texture = tree.nodes.new("ShaderNodeTexImage")
+        texture.location = (-650, 150)
+        texture.image = image
+        texture.interpolation = "Closest"
+        colour = texture.outputs["Color"]
+
+    if lightmap is not None:
+        # Unlit, as in the game: texture times baked lighting, as emission.
+        uv = tree.nodes.new("ShaderNodeUVMap")
+        uv.location = (-850, -200)
+        uv.uv_map = "Lightmap"
+        light = tree.nodes.new("ShaderNodeTexImage")
+        light.location = (-650, -200)
+        light.image = lightmap
+        light.interpolation = "Linear"
+        light.extension = "EXTEND"
+        tree.links.new(uv.outputs["UV"], light.inputs["Vector"])
+        multiply = tree.nodes.new("ShaderNodeMix")
+        multiply.location = (-300, 0)
+        multiply.data_type = "RGBA"
+        multiply.blend_type = "MULTIPLY"
+        multiply.inputs["Factor"].default_value = 1.0
+        multiply.inputs[6].default_value = MISSING_COLOUR
+        if colour is not None:
+            tree.links.new(colour, multiply.inputs[6])
+        tree.links.new(light.outputs["Color"], multiply.inputs[7])
+        shader.inputs["Base Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+        tree.links.new(multiply.outputs[2], shader.inputs["Emission Color"])
+        shader.inputs["Emission Strength"].default_value = lightmap_brightness
+    elif colour is not None:
+        tree.links.new(colour, shader.inputs["Base Color"])
+
+    if image is not None and texture_name.startswith("{"):
+        # Alpha-tested ("masked") textures: palette index 255 is see-through.
+        tree.links.new(texture.outputs["Alpha"], shader.inputs["Alpha"])
+        if hasattr(material, "surface_render_method"):
+            material.surface_render_method = "DITHERED"
+        else:
+            material.blend_method = "CLIP"
+    return material
+
+
+def _stitch(bsp: Bsp, map_name: str, root: bpy.types.Collection, options: ImportOptions) -> None:
+    """Record the map's landmarks and, if asked, line it up with an already imported map.
+
+    In a campaign, an info_landmark of the same name sits in both maps of a level
+    change; moving this map by the difference of their positions joins the two.
+    """
+    landmarks = {
+        entity["targetname"]: Vector(_vec3(entity["origin"])) * options.scale
+        for entity in bsp.entities
+        if entity.get("classname") == "info_landmark" and "targetname" in entity and "origin" in entity
+    }
+    offset = Vector((0.0, 0.0, 0.0))
+    if options.stitch_changelevel and landmarks:
+        offset = _find_stitch(bsp, root, landmarks) or offset
+    if offset.length:
+        for obj in root.all_objects:
+            if obj.parent is None:
+                obj.location += offset
+        print(f"goldimporter: moved {map_name} by {tuple(offset)} to join an imported map")
+    root["goldimporter_map"] = map_name.lower()
+    root["goldimporter_landmarks"] = {name: list(position + offset) for name, position in landmarks.items()}
+
+
+def _find_stitch(bsp: Bsp, root: bpy.types.Collection, landmarks: dict[str, Vector]) -> Vector | None:
+    for entity in bsp.entities:
+        if entity.get("classname") != "trigger_changelevel":
+            continue
+        other_map = entity.get("map", "").lower()
+        landmark = entity.get("landmark")
+        if not other_map or landmark not in landmarks:
+            continue
+        for collection in bpy.data.collections:
+            if collection == root or collection.get("goldimporter_map") != other_map:
+                continue
+            if collection.users == 0 or not _in_scene(collection):
+                continue
+            theirs = collection.get("goldimporter_landmarks", {}).get(landmark)
+            if theirs is not None:
+                return Vector(theirs) - landmarks[landmark]
+    return None
+
+
+def _in_scene(collection: bpy.types.Collection) -> bool:
+    return any(collection in scene.collection.children_recursive for scene in bpy.data.scenes)
