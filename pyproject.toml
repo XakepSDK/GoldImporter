@@ -1,5 +1,5 @@
-# Development tooling only (pytest, ruff); not a pip-installable package. The add-on
-# packaged as a Blender extension by tools/build.py.
+# Development tooling only (pytest, ruff); not a pip-installable package. The add-on itself
+# is the goldimporter/ folder, packaged as a Blender extension by tools/build.py.
 [project]
 name = "goldimporter"
 version = "2.0.0"
