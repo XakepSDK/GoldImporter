@@ -156,6 +156,10 @@ def parse_bsp(data: bytes) -> Bsp:
             raise BspError(f"lump {i} lies outside the file (truncated or corrupt map)")
         lumps.append(memoryview(data)[offset : offset + length])
 
+    # Blue Shift's maps swap the first two lumps: the entities are where the planes should be.
+    if not _looks_like_entities(lumps[LUMP_ENTITIES]) and _looks_like_entities(lumps[LUMP_PLANES]):
+        lumps[LUMP_ENTITIES], lumps[LUMP_PLANES] = lumps[LUMP_PLANES], lumps[LUMP_ENTITIES]
+
     bsp = Bsp(version=version)
     bsp.entities = parse_entities(bytes(lumps[LUMP_ENTITIES]))
     bsp.textures = _parse_textures(lumps[LUMP_TEXTURES])
@@ -177,6 +181,10 @@ def parse_bsp(data: bytes) -> Bsp:
     bsp.surfedges = list(struct.unpack(f"<{len(surfedges) // 4}i", surfedges))
     bsp.lighting = bytes(lumps[LUMP_LIGHTING])
     return bsp
+
+
+def _looks_like_entities(lump: memoryview) -> bool:
+    return bytes(lump[:64]).lstrip().startswith(b"{")
 
 
 def _trim(view: memoryview, size: int) -> memoryview:

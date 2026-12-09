@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass, field
 from math import cos, radians, sin
@@ -80,10 +81,7 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
     for index in range(len(bsp.models)):
         entity = brush_entities.get(index)
         if index != 0 and entity is not None:
-            wanted = options.import_brush_entities or (
-                options.stitch_changelevel and entity.get("classname") == "trigger_changelevel"
-            )
-            if not wanted:
+            if not options.import_brush_entities:
                 continue
         wanted_models.append(index)
 
@@ -127,16 +125,15 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
 
     lights = []
     points = []
+    targets = {e["targetname"]: e for e in bsp.entities if "targetname" in e and "origin" in e}
     for entity in bsp.entities:
         classname = entity.get("classname", "")
         if entity.get("model", "").startswith("*") or "origin" not in entity:
             continue
         if classname in LIGHT_CLASSES:
             if options.import_lights:
-                lights.append(_light_add(entity, options))
-        elif options.import_point_entities or (
-            options.stitch_changelevel and classname == "info_landmark"
-        ):
+                lights.append(_light_add(entity, options, targets))
+        elif options.import_point_entities:
             points.append(_entity_add(entity, options.scale))
 
     if lights:
@@ -152,8 +149,7 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
             collection.objects.link(obj)
         result.entities = len(points)
 
-    if options.stitch_changelevel:
-        _stitch(map_name, root)
+    _stitch(bsp, map_name, root, options)
     return result
 
 
@@ -200,7 +196,7 @@ def _entity_add(entity: dict[str, str], scale: float) -> bpy.types.Object:
     return obj
 
 
-def _light_add(entity: dict[str, str], options: ImportOptions) -> bpy.types.Object:
+def _light_add(entity: dict[str, str], options: ImportOptions, targets: dict) -> bpy.types.Object:
     classname = entity["classname"]
     # "_light" is "r g b" or "r g b brightness" (0-255 colour); old maps use "light".
     values = []
@@ -242,6 +238,12 @@ def _light_add(entity: dict[str, str], options: ImportOptions) -> bpy.types.Obje
         direction = Vector(
             (cos(radians(pitch)) * cos(radians(yaw)), cos(radians(pitch)) * sin(radians(yaw)), sin(radians(pitch)))
         )
+        # A spot light aimed at an entity points at it whatever its angles say.
+        target = targets.get(entity.get("target", ""))
+        if kind == "SPOT" and target is not None:
+            towards = Vector(_vec3(target["origin"])) - Vector(_vec3(entity["origin"]))
+            if towards.length > 0:
+                direction = towards.normalized()
         obj.rotation_mode = "QUATERNION"
         obj.rotation_quaternion = direction.to_track_quat("-Z", "Y")
     for key, value in entity.items():
@@ -321,45 +323,55 @@ def _create_materials(
     map_name: str,
     lightmap: bpy.types.Image | None,
 ):
+    """One new material per texture of this map, named "<map>/<texture>".
+
+    Materials are never reused from an earlier import: the same name can stand for
+    other pixels (embedded textures), another lightmap or a texture missing then.
+    """
     materials = []
     for texture in bsp.textures:
         if texture is None:
             materials.append(None)
             continue
-        # Lightmapped materials use the map's own lightmap, so they are per map.
-        name = f"{map_name}/{texture.name}" if lightmap is not None else texture.name
-        material = bpy.data.materials.get(name)
-        if material is None:
-            image = _load_image(texture, resolver, options)
-            if image is None and texture.name.lower() not in SKIPPED_TEXTURES | TOOL_TEXTURES:
-                result.missing_textures.append(texture.name)
-            material = _new_material(name, texture.name, image, lightmap, options.lightmap_brightness)
+        image = _load_image(texture, resolver, options)
+        if image is None and texture.name.lower() not in SKIPPED_TEXTURES | TOOL_TEXTURES:
+            result.missing_textures.append(texture.name)
+        name = f"{map_name}/{texture.name}"
+        material = _new_material(name, texture.name, image, lightmap, options.lightmap_brightness)
         materials.append(material)
     return materials
 
 
+def _image_key(texture_name: str, data: bytes | str, brightness: float) -> str:
+    content = data.encode() if isinstance(data, str) else data
+    return f"{texture_name.lower()}:{hashlib.sha1(content).hexdigest()}:{brightness:.4f}"
+
+
 def _load_image(texture, resolver: TextureResolver, options: ImportOptions) -> bpy.types.Image | None:
-    image = bpy.data.images.get(texture.name)
-    if image is not None:
-        return image
+    """The texture's image, shared between imports only when its pixels are the same."""
     source = resolver.find(texture)
     if source is None:
         return None
+    key = _image_key(texture.name, source.miptex or source.image_path, options.brightness_adjust)
+    for image in bpy.data.images:
+        if image.get("goldimporter_key") == key:
+            return image
     if source.image_path:
-        image = bpy.data.images.load(source.image_path, check_existing=True)
+        image = bpy.data.images.load(source.image_path)
         image.name = texture.name
-        return image
-    try:
-        width, height, pixels = decode_miptex(source.miptex, texture.name)
-    except WadError:
-        return None
-    if options.brightness_adjust:
-        pixels = pixels.reshape(-1, 4)
-        pixels[:, :3] = np.clip(pixels[:, :3] + options.brightness_adjust, 0.0, 1.0)
-        pixels = pixels.reshape(-1)
-    image = bpy.data.images.new(texture.name, width=width, height=height, alpha=True)
-    image.pixels.foreach_set(pixels)
-    image.pack()
+    else:
+        try:
+            width, height, pixels = decode_miptex(source.miptex, texture.name)
+        except WadError:
+            return None
+        if options.brightness_adjust:
+            pixels = pixels.reshape(-1, 4)
+            pixels[:, :3] = np.clip(pixels[:, :3] + options.brightness_adjust, 0.0, 1.0)
+            pixels = pixels.reshape(-1)
+        image = bpy.data.images.new(texture.name, width=width, height=height, alpha=True)
+        image.pixels.foreach_set(pixels)
+        image.pack()
+    image["goldimporter_key"] = key
     image["goldimporter_source"] = source.origin
     return image
 
@@ -374,7 +386,8 @@ def _new_material(
     material = bpy.data.materials.new(name)
     material.preview_render_type = "CUBE"
     material.use_backface_culling = True
-    material.use_nodes = True  # always on from Blender 5.0, needed before
+    if bpy.app.version < (5, 0, 0):
+        material.use_nodes = True  # always on, and deprecated, from Blender 5.0
     tree = material.node_tree
     tree.nodes.clear()
     output = tree.nodes.new("ShaderNodeOutputMaterial")
@@ -434,31 +447,47 @@ def _new_material(
     return material
 
 
-def _stitch(map_name: str, root: bpy.types.Collection) -> None:
-    """Move a map so its trigger_changelevel lines up with an already imported map."""
-    own = bpy.data.collections.get(f"{map_name}_entities")
-    if own is None:
-        return
-    for obj in root.all_objects:
-        if obj.get("classname") != "trigger_changelevel" or "map" not in obj or "landmark" not in obj:
-            continue
-        other = bpy.data.collections.get(f"{obj['map']}_entities")
-        if other is None:
-            continue
-        mine = _landmark(own, obj["landmark"])
-        theirs = _landmark(other, obj["landmark"])
-        if mine is None or theirs is None:
-            continue
-        offset = theirs.location - mine.location
-        for moved in root.all_objects:
-            if moved.parent is None:
-                moved.location += offset
-        print(f"goldimporter: stitched {map_name} to {obj['map']} by {offset}")
-        return
+def _stitch(bsp: Bsp, map_name: str, root: bpy.types.Collection, options: ImportOptions) -> None:
+    """Record the map's landmarks and, if asked, line it up with an already imported map.
+
+    In a campaign, an info_landmark of the same name sits in both maps of a level
+    change; moving this map by the difference of their positions joins the two.
+    """
+    landmarks = {
+        entity["targetname"]: Vector(_vec3(entity["origin"])) * options.scale
+        for entity in bsp.entities
+        if entity.get("classname") == "info_landmark" and "targetname" in entity and "origin" in entity
+    }
+    offset = Vector((0.0, 0.0, 0.0))
+    if options.stitch_changelevel and landmarks:
+        offset = _find_stitch(bsp, root, landmarks) or offset
+    if offset.length:
+        for obj in root.all_objects:
+            if obj.parent is None:
+                obj.location += offset
+        print(f"goldimporter: moved {map_name} by {tuple(offset)} to join an imported map")
+    root["goldimporter_map"] = map_name.lower()
+    root["goldimporter_landmarks"] = {name: list(position + offset) for name, position in landmarks.items()}
 
 
-def _landmark(collection: bpy.types.Collection, name: str) -> bpy.types.Object | None:
-    for obj in collection.all_objects:
-        if obj.get("classname") == "info_landmark" and obj.get("targetname") == name:
-            return obj
+def _find_stitch(bsp: Bsp, root: bpy.types.Collection, landmarks: dict[str, Vector]) -> Vector | None:
+    for entity in bsp.entities:
+        if entity.get("classname") != "trigger_changelevel":
+            continue
+        other_map = entity.get("map", "").lower()
+        landmark = entity.get("landmark")
+        if not other_map or landmark not in landmarks:
+            continue
+        for collection in bpy.data.collections:
+            if collection == root or collection.get("goldimporter_map") != other_map:
+                continue
+            if collection.users == 0 or not _in_scene(collection):
+                continue
+            theirs = collection.get("goldimporter_landmarks", {}).get(landmark)
+            if theirs is not None:
+                return Vector(theirs) - landmarks[landmark]
     return None
+
+
+def _in_scene(collection: bpy.types.Collection) -> bool:
+    return any(collection in scene.collection.children_recursive for scene in bpy.data.scenes)

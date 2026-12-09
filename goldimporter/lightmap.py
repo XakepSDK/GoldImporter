@@ -90,6 +90,7 @@ def build_atlas(bsp: Bsp, lighting: bytes, face_indices: list[int] | None = None
         if face.light_offset >= 0
         and face.styles[0] != 255
         and face.num_edges >= 3
+        and face.texinfo < len(bsp.texinfos)
         and not bsp.texinfos[face.texinfo].flags & TEX_SPECIAL
     ]
     # Each face's samples run up to the next face's, which tells the stored size.
@@ -111,6 +112,9 @@ def build_atlas(bsp: Bsp, lighting: bytes, face_indices: list[int] | None = None
     order = sorted(faces, key=lambda i: (-faces[i].height, -faces[i].width))
     area = sum((lm.width + 2 * PADDING) * (lm.height + 2 * PADDING) for lm in faces.values())
     atlas_width = 64
+    widest = max((lm.width for lm in faces.values()), default=0) + 2 * PADDING
+    while atlas_width < widest:
+        atlas_width *= 2
     while atlas_width * atlas_width < area * 1.3 and atlas_width < 8192:
         atlas_width *= 2
     x, y, shelf = 2 + 2 * PADDING, 0, 2 + 2 * PADDING
@@ -127,7 +131,10 @@ def build_atlas(bsp: Bsp, lighting: bytes, face_indices: list[int] | None = None
         atlas_height *= 2
 
     rgb = np.zeros((atlas_height, atlas_width, 3), dtype=np.uint8)
-    rgb[PADDING : PADDING + 2, PADDING : PADDING + 2] = 255
+    # Faces without a lightmap (water, sky) are drawn at their texture's colour. The
+    # importer doubles the lightmap by default (lightmap_brightness 2.0), so store
+    # half of white in linear terms: 188 in sRGB.
+    rgb[PADDING : PADDING + 2, PADDING : PADDING + 2] = 188
     data = np.frombuffer(lighting, dtype=np.uint8)
     for index, lm in faces.items():
         offset = bsp.faces[index].light_offset

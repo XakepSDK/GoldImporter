@@ -136,7 +136,11 @@ class GOLDIMPORTER_OT_bsp(Operator, ImportHelper):
 
     def invoke(self, context, event):
         # From a drag and drop the path is set already: confirm in a popup.
-        return self.invoke_popup(context)
+        # (ImportHelper.invoke_popup does the same, but not in every 4.x release.)
+        if self.properties.is_property_set("filepath"):
+            return context.window_manager.invoke_props_dialog(self, confirm_text="Import", title=self.filepath)
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
 
     def map_paths(self) -> list[str]:
         directory = self.directory or os.path.dirname(self.filepath)

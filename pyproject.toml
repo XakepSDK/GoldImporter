@@ -1,0 +1,32 @@
+# Development tooling only (pytest, ruff); not a pip-installable package. The add-on
+# packaged as a Blender extension by tools/build.py.
+[project]
+name = "goldimporter"
+version = "2.0.0"
+description = "Blender add-on importing GoldSrc (Half-Life 1) BSP v30 maps"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.11"
+
+[project.optional-dependencies]
+# bpy from PyPI is Blender as a Python module; its version pins the Python version
+# (bpy 5.x needs Python 3.13, bpy 4.2 needs Python 3.11).
+dev = ["bpy>=4.2", "pytest>=8", "ruff>=0.6"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "original: reads maps of a Half-Life installation (set GOLDSRC_DIR to its Half-Life folder)",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["UP037"]
+
+[tool.ruff.lint.per-file-ignores]
+# Blender's property annotations are not real type hints.
+"goldimporter/__init__.py" = ["F722", "F821"]

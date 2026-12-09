@@ -1,68 +1,85 @@
 # GoldImporter
-## GoldSrc (Half life) BSP Importer for Blender
+## GoldSrc (Half-Life 1) BSP importer for Blender
 
-__This repository is a Goldsrc fork of the original [blender_io_mesh_bsp](https://github.com/andyp123/blender_io_mesh_bsp/) released by andyp123__
+A Blender add-on that imports GoldSrc BSP v30 maps (Half-Life, Counter-Strike 1.6 and other
+GoldSrc games) with their textures, baked lighting, lights and entities.
 
-An add-on for [Blender](https://www.blender.org/) that makes it possible to import Goldsrc BSP files, (including textures stored in the BSP) as materials. It works with Blender 4.0+
+Works with Blender 4.2 and later, and is tested on Blender 5.3.
 
-![Imported level (c0a0)](https://raw.githubusercontent.com/stalker2106x/goldimporter/master/README_img/c0a0.png)
+*Forked from [stalker2106x/GoldImporter](https://github.com/stalker2106x/GoldImporter) by Maxime
+Martens, itself a GoldSrc fork of [blender_io_mesh_bsp](https://github.com/andyp123/blender_io_mesh_bsp/)
+by Andrew Palmer.*
+
+![Imported level (c0a0)](README_img/c0a0.png)
 
 ## Features
-- Imports all BSP models as mesh
-- Imports all lights as blender lights
-- Imports all entities as empty and add fields as custom properties
-- Stitches matching trigger_changelevel between imports
+- Imports the world and, optionally, brush entities (doors, triggers, func_wall...) as meshes.
+  Brush entities built around an origin brush are placed at their origin.
+- Finds every texture by itself: textures embedded in the BSP, then the WAD files the map lists,
+  looked up in the map's mod folder (and its `_downloads`, `_addon`, `_hd` variants) and in
+  Half-Life's `valve` folder. Textures whose name starts with `{` are alpha-tested.
+- Shows the map's baked lighting (its lightmaps) as in the game, or plain materials for
+  Blender's own lights.
+- Imports `light`, `light_spot` and `light_environment` as Blender lights (colour, brightness,
+  pitch, cone, target).
+- Imports point entities as empties, with every key as a custom property.
+- Lines up maps of a campaign at their level changes (matching `info_landmark`s).
+- Import several maps at once, or drag a `.bsp` file onto the 3D viewport.
 
 ## Installation
-1. Download the latest release from GitHub by clicking [here](https://github.com/stalker2106x/goldimporter/releases/).
-2. In Blender, open Preferences (Edit > Preferences) and switch to the Add-ons section.
-3. Select 'Install Add-on from file...' and select the ZIP file that you downloaded.
-4. Search for the add-on in the list (enter 'BSP' to quickly find it) and enable it.
-5. Check addon preferences and provide "Extracted WAD path", which is a folder containing all textures used in your map in PNG format, all lowercase.
-You can obtain them by extracting Half-life WADs using any WAD tool such as [wad3-cli](https://github.com/Stalker2106x/wad3-cli)
+1. Download `goldimporter-<version>.zip` from the [releases](https://github.com/XakepSDK/GoldImporter/releases)
+   (or build it, below). Don't unpack it.
+2. In Blender: Edit > Preferences > Get Extensions, then the drop-down menu at the top right,
+   Install from Disk..., and pick the zip.
+3. If an older GoldImporter is installed as a legacy add-on (Add-ons list, "goldimporter"),
+   remove it first.
 
 ## Usage
+File > Import > GoldSrc BSP (.bsp), and pick one or more maps inside a game installation, for
+example `Half-Life/cstrike/maps/de_dust2.bsp`. Textures are found automatically when the map
+sits in `<game>/<mod>/maps/`.
 
-You will be able to import GoldSrc bsp files from __File > Import > Goldsrc BSP (.bsp)__.
-Selecting this option will open the file browser and allow you to select a file to load.
+For maps outside an installation, set **Extra texture folder** in the add-on's preferences to a
+folder holding the WAD files, or textures extracted from WADs as images (one file per texture,
+named like the texture).
 
-__NOTE: GoldImporter uses external textures, check addon preferences to configure your WAD folder__
+Missing textures show as magenta and are listed in Blender's status bar and Info editor.
 
-## Import flags
+For colours as in the game, set Render Properties > Color Management > View Transform to
+**Standard**.
 
-### Brightness Adjust (default: 0.0)
-Adjust the value of this setting to increase or decrease the brightness of imported
-textures.
+## Import options
 
-### Scale (default: 0.03125)
-Changes the size of the imported geometry. The size of a unit in Quake is not the
-same as in Blender. Scale is set so that 32 units in Quake is 1m in Blender, so setting
-scale to 1 will make everything huge.
+| Option | Default | |
+| --- | --- | --- |
+| Scale | 0.03125 | Blender units per map unit: 32 map units make 1 m. |
+| Create Materials | On | Load the textures into materials. |
+| Shading | Baked Lightmaps | *Baked Lightmaps*: unlit materials showing the map's own lighting, as in the game (one lightmap image per map, on a second UV map named `Lightmap`). *Blender Lights*: plain textured materials for Blender's lights. |
+| Lightmap Brightness | 2.0 | Strength of the baked lighting. |
+| Texture Brightness | 0.0 | Added to the textures' colours. |
+| Import Lights | On | Lights from light entities. |
+| Light Power | 1.0 | Multiplies the lights' power. |
+| Import Brush Entities | Off | Doors, triggers, func_wall and the like. |
+| Import Point Entities | Off | Empties for point entities. |
+| Stitch Level Changes | On | Move the map so its `trigger_changelevel` landmark lines up with an imported map's. |
 
-### Create Materials (default: On)
-Enable or Disable the creation of materials and storing of texture data in the .blend
-file.
+Not imported: light styles other than the first (switchable and flickering lights show their
+default state only), decals, models (`.mdl`) and the sky box.
 
-### Import Lights (default: On)
-Import any light entity data in the BSP as lights in Blender. This works quite well for
-older maps, but modern maps often have static light data stripped from the BSP, since
-it doesn't ever change, so the only type of light data that will be imported is for
-lights that are animated or have an ambient effect.
+## Development
 
-### Import Brush Entities (default: Off)
-Import all brush entities such as triggers in Blender.
+```
+python -m venv .venv
+.venv/bin/pip install "bpy==5.3.*" pytest ruff   # bpy (Blender as a module) needs Python 3.13
+.venv/bin/python -m pytest          # the tests build small maps and WADs of their own
+GOLDSRC_DIR=/path/to/Half-Life .venv/bin/python -m pytest   # also import de_dust2, c1a0, crossfire
+.venv/bin/ruff check .
+python tools/build.py               # dist/goldimporter-<version>.zip
+```
 
-### Import Point Entities (default: Off)
-Import all point entities as empties in Blender.
+`goldimporter/bsp.py`, `wad.py`, `textures.py` and `lightmap.py` read the files and need no
+Blender; `importer.py` builds the Blender data and `__init__.py` holds the operator. CI runs the
+tests on Blender 4.2 and 5.3 and attaches the zip to a release when a `v*` tag is pushed.
 
-### Stitch changelevel (default: On)
-When importing a map, the addon will scan the current scene for matching trigger_changelevel and info_landmark entities.
-Only one valid stitch will be achieved, stitches attempt order is defined by the BSP order of trigger_changelevel model Ids.
-
-## Collections
-When a BSP is imported into Blender, the level geometry will be put in a collection
-named after the file. Entities and lights will also be placed into collections. If the
-map name is e1m1.bsp, the resulting collections will look like this:
-* 'e1m1' - level geometry
-* 'e1m1_entities' - entities
-* 'e1m1_lights' - lights
+## License
+GPL-3.0-or-later.
