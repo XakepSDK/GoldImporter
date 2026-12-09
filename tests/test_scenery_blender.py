@@ -430,3 +430,12 @@ def test_operator_reports_missing_files(game, capfd):
     assert _bpy().ops.goldimporter.bsp(filepath=game.map_path) == {"FINISHED"}
     out = capfd.readouterr()
     assert "test: files not found: sprites/nothere.spr" in out.out + out.err
+
+
+def test_entity_colour_keys_in_order():
+    from goldimporter.scenery import entity_colour
+
+    assert entity_colour({}) == (1.0, 1.0, 1.0)
+    assert entity_colour({"rendercolor": "0 0 0", "_light": "255 128 0 200"}) == pytest.approx((1, 128 / 255, 0))
+    # Three numbers at most 1 are read as 0-1.
+    assert entity_colour({"color": "1 0.5 0"}) == pytest.approx((1, 0.5, 0))

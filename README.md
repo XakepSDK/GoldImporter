@@ -58,8 +58,20 @@ FGD, separated by `;`). With them:
 - The key table shows each key's name from the FGD, a menu for its choices and flags
   (`spawnflags` as checkboxes), its help on the `?` button, and the class's keys not set yet.
 - Entities without a `model` key show the model of their class (`studio(...)`, or the default of
-  its `model` key, such as `hostage_entity`), and point entities are boxes of their class's size
-  and colour.
+  its `model` key, such as `hostage_entity`), in the sequence of its `sequence(...)` helper unless
+  the entity's own `sequence` key says otherwise.
+- The map looks as it does in an editor's 3D view (as JACK draws it):
+  - Point entities are solid boxes of their class's size and colour (magenta, ±8 units, when the
+    FGD names none), shaded by face direction, with a white arrow for classes with `flags(Angle)`.
+  - Classes with an `iconsprite(...)` show it, 16 units across, tinted by the entity's colour.
+  - Trigger, clip, origin, hint, skip and bevel textures are half see-through.
+  - Brush entities and models in a render mode are see-through by `renderamt` (never fainter than
+    0.2); glow and additive add light; `{` textures are cut out only in the colour, texture and
+    solid modes, as in the game.
+
+For the full editor look with Half-Life, point the preferences at JACK's `halflife/halflife.fgd`:
+it names a model for every monster and item, and the icon sprites are then read from JACK's
+`sprites.pak` beside it.
 
 Without an FGD, Add Entity offers the classes already in the scene.
 

@@ -14,7 +14,7 @@ from mathutils import Euler, Vector
 from .bsp import Bsp
 from .decals import Surfaces, decode_decal
 from .entities import finite_int, set_entity_keys
-from .gamefiles import find_file, mod_folders
+from .gamefiles import find_file, find_in_paks, mod_folders
 from .lightmap import Atlas
 from .sky import SIDES, bake_equirectangular, find_sky, sky_name
 from .spr import (
@@ -26,7 +26,7 @@ from .spr import (
     PARALLEL_ORIENTED,
     PARALLEL_UPRIGHT,
     SprError,
-    read_spr,
+    parse_spr,
 )
 from .textures import _listdir_lower, search_folders
 from .wad import Wad, WadError
@@ -375,6 +375,42 @@ def _sprite_look(entity: dict[str, str], texture_format: int) -> tuple[str, tupl
     return "BLEND", tint, amount
 
 
+ICON_SIZE = 16.0
+# Keys an editor takes an entity's colour from, in order.
+COLOUR_KEYS = ("rendercolor", "color", "_color", "_light", "light")
+
+
+def entity_colour(entity: dict[str, str]) -> tuple[float, float, float]:
+    """The colour an editor tints an entity's icon with (0-1), white when it has none.
+
+    Three numbers all at most 1 are read as 0-1; black counts as none.
+    """
+    for key in COLOUR_KEYS:
+        values = []
+        for part in entity.get(key, "").split()[:3]:
+            try:
+                values.append(float(part))
+            except ValueError:
+                break
+        if len(values) < 3 or any(v != v for v in values):
+            continue
+        if all(v <= 1.0 for v in values):
+            values = [v * 255.0 for v in values]
+        colour = tuple(min(max(v, 0.0), 255.0) / 255.0 for v in values)
+        if colour != (0.0, 0.0, 0.0):
+            return colour
+    return (1.0, 1.0, 1.0)
+
+
+def _icon_look(entity: dict[str, str]) -> tuple[str, tuple[float, float, float], float]:
+    """Icons are cut out and tinted; a non-normal render mode makes them see-through."""
+    tint = entity_colour(entity)
+    if finite_int(entity.get("rendermode", "0")) == 0:
+        return "CLIP", tint, 1.0
+    amount = min(max(_number(entity, "renderamt", 255.0), 0.0), 255.0) / 255.0
+    return "BLEND", tint, max(amount, 0.2)
+
+
 def _sprite_material(name: str, image: bpy.types.Image, look: str, tint, amount: float) -> bpy.types.Material:
     material = _new_material(name)
     material.use_backface_culling = False
@@ -521,11 +557,15 @@ def add_sprites(
     icons: dict[int, str] | None = None,
     built: set[int] | None = None,
     extra_folders: list[str] = (),
+    sprite_classes: set[str] = frozenset(),
 ) -> list[bpy.types.Object]:
-    """Objects for env_sprite and env_glow entities showing a .spr's first frame.
+    """Objects for env_sprite and env_glow entities (and ``sprite_classes``, whose
+    definitions show their "model" sprite) showing a .spr's first frame.
 
     With ``icons`` (sprite paths by id of the entity dict), objects for those entities
-    instead, showing their class's icon sprite as an editor does.
+    instead, showing their class's icon sprite as an editor does: 16 units across,
+    tinted by the entity's colour. Icons are also looked for in .pak archives of
+    ``extra_folders`` (an editor's sprites.pak).
     """
     folders = mod_folders(map_path) + [f for f in extra_folders if os.path.isdir(f)]
     sprites: dict[str, tuple | None] = {}
@@ -536,7 +576,7 @@ def add_sprites(
             if id(entity) not in icons or "origin" not in entity:
                 continue
             model = icons[id(entity)].replace("\\", "/")
-        elif entity.get("classname") not in SPRITE_CLASSES or "origin" not in entity:
+        elif entity.get("classname") not in SPRITE_CLASSES | sprite_classes or "origin" not in entity:
             continue
         else:
             model = entity.get("model", "").replace("\\", "/")
@@ -545,12 +585,22 @@ def add_sprites(
         key = model.lower()
         if key not in sprites:
             path = find_file(folders, model)
-            loaded = None
+            data = None
             if path:
                 try:
-                    sprite = read_spr(path)
                     with open(path, "rb") as file:
-                        digest = hashlib.sha1(file.read()).hexdigest()
+                        data = file.read()
+                except OSError:
+                    data = None
+            elif icons is not None:
+                packed = find_in_paks(folders, model)
+                if packed is not None:
+                    path, data = f"{packed[0]}/{model}", packed[1]
+            loaded = None
+            if data is not None:
+                try:
+                    sprite = parse_spr(data)
+                    digest = hashlib.sha1(data).hexdigest()
                     frame = sprite.first_frame
                     image = _packed_image(
                         os.path.basename(model), frame.width, frame.height, sprite.rgba(), f"spr:{key}:{digest}"
@@ -566,14 +616,22 @@ def add_sprites(
             continue
         sprite, image = sprites[key]
 
-        look, tint, amount = _sprite_look(entity, sprite.texture_format)
+        if icons is not None:
+            look, tint, amount = _icon_look(entity)
+        else:
+            look, tint, amount = _sprite_look(entity, sprite.texture_format)
         material_key = (key, look, tint, round(amount, 4))
         if material_key not in materials:
             materials[material_key] = _sprite_material(
                 f"{map_name}/sprite/{os.path.basename(model)}", image, look, tint, amount
             )
-        scale = _number(entity, "scale", 1.0)
-        scale = scale if scale > 0 else 1.0
+        if icons is not None:
+            # Icons span ICON_SIZE units on their longer side, whatever their pixels.
+            frame = sprite.first_frame
+            scale = ICON_SIZE / max(frame.width, frame.height, 1)
+        else:
+            scale = _number(entity, "scale", 1.0)
+            scale = scale if scale > 0 else 1.0
         pitch, yaw, roll = _vec3(entity.get("angles", ""))
         if "angle" in entity:
             yaw = _number(entity, "angle", yaw)

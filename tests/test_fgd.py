@@ -60,6 +60,29 @@ def test_classes_and_kinds():
     assert fgd.get("glowing").kind == "BaseClass"
 
 
+def test_extra_strings_after_the_description():
+    # Some editors' FGDs add a help link after the description, and help to choices.
+    fgd = parse_fgd(
+        '@PointClass size(-4 -4 -4, 4 4 4) = thing : "A thing" : "http://example.invalid/thing"\n'
+        '[\n  health(integer) : "Health" : 10\n'
+        '  spawnflags(flags) = [ 1 : "Dark" : 0 : "Starts dark" ]\n]\n'
+    )
+    thing = fgd.get("thing")
+    assert thing.description == "A thing"
+    assert set(thing.keys) == {"health", "spawnflags"}
+    assert thing.keys["spawnflags"].choices[0].name == "Dark"
+
+
+def test_sequence_and_angle_helpers():
+    fgd = parse_fgd(
+        '@BaseClass flags(Light, Angle) sequence(2) = Base []\n'
+        '@PointClass base(Base) studio("models/x.mdl") = thing []\n'
+        '@PointClass = other []\n'
+    )
+    assert fgd.get("thing").sequence == 2 and fgd.get("thing").has_direction
+    assert fgd.get("other").sequence is None and not fgd.get("other").has_direction
+
+
 def test_description_joined_with_plus():
     assert parse_fgd(FGD).get("item_crate").description == "A crate you can break"
 
@@ -337,7 +360,7 @@ def test_render_amount_zero_stays_findable(game, blender):
     blender.ops.goldimporter.bsp(filepath=game.map_path)
     _door, material = _door_material(blender)
     shader = next(n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
-    assert shader.inputs["Alpha"].default_value == pytest.approx(0.15)
+    assert shader.inputs["Alpha"].default_value == pytest.approx(0.2)
 
 
 def test_render_mode_additive(game, blender):
@@ -348,13 +371,67 @@ def test_render_mode_additive(game, blender):
     assert {"ADD_SHADER", "BSDF_TRANSPARENT"} <= kinds
 
 
-def test_render_mode_colour(game, blender):
+def test_render_mode_colour_does_not_tint(game, blender):
+    # Editors draw colour mode as texture mode: rendercolor does not tint brushes.
     _door_map(game, rendermode="1", renderamt="255", rendercolor="255 0 0")
     blender.ops.goldimporter.bsp(filepath=game.map_path)
     _door, material = _door_material(blender)
+    assert material.surface_render_method == "BLENDED"
     shader = next(n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
-    assert tuple(shader.inputs["Emission Color"].default_value)[:3] == pytest.approx((1, 0, 0))
-    assert not shader.inputs["Emission Color"].is_linked
+    assert shader.inputs["Emission Color"].is_linked
+
+
+def test_render_mode_glow_is_additive(game, blender):
+    _door_map(game, rendermode="3", renderamt="128")
+    blender.ops.goldimporter.bsp(filepath=game.map_path)
+    _door, material = _door_material(blender)
+    assert {"ADD_SHADER", "BSDF_TRANSPARENT"} <= {n.type for n in material.node_tree.nodes}
+
+
+def _fence_door_map(game, **keys):
+    entities = fx.make_entities(fx.WAD_PATH_KEY)
+    door = next(e for e in entities if e["classname"] == "func_door")
+    door.update(keys)
+    bsp = fx.build_bsp(
+        entities,
+        [fx.FLOOR, fx.Texture(fx.WADWALL.name, 16, 16), fx.FENCE, fx.SKY],
+        [fx.room_model(), fx.cube_model(texture=fx.TEX_FENCE)],
+    )
+    with open(game.map_path, "wb") as file:
+        file.write(bsp)
+
+
+def test_render_mode_solid_cuts_out_masked_textures(game, blender):
+    _fence_door_map(game, rendermode="4", renderamt="255")
+    blender.ops.goldimporter.bsp(filepath=game.map_path)
+    _door, material = _door_material(blender)
+    shader = next(n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    assert material.surface_render_method == "DITHERED"
+    assert shader.inputs["Alpha"].is_linked
+    # The world's fence keeps its see-through pixels' colour, as in an editor.
+    world = blender.data.materials["test/{fence"]
+    assert not world.node_tree.nodes["Principled BSDF"].inputs["Alpha"].is_linked
+
+
+def test_render_mode_solid_at_amount_zero_is_faint(game, blender):
+    _fence_door_map(game, rendermode="4", renderamt="0")
+    blender.ops.goldimporter.bsp(filepath=game.map_path)
+    _door, material = _door_material(blender)
+    assert material.surface_render_method == "BLENDED"
+    multiply = next(n for n in material.node_tree.nodes if n.type == "MATH")
+    assert multiply.inputs[1].default_value == pytest.approx(0.2)
+
+
+def test_trigger_texture_is_half_see_through(game, blender):
+    with open(game.map_path, "wb") as file:
+        file.write(fx.make_map(extra_textures=[fx.Texture("AAATRIGGER", 16, 16), fx.Texture("NULL", 16, 16)]))
+    blender.ops.goldimporter.bsp(filepath=game.map_path)
+    trigger = blender.data.materials["test/AAATRIGGER"]
+    assert trigger.surface_render_method == "BLENDED"
+    shader = trigger.node_tree.nodes["Principled BSDF"]
+    assert shader.inputs["Alpha"].default_value == pytest.approx(0.5)
+    # Other tool textures are drawn opaque.
+    assert blender.data.materials["test/NULL"].surface_render_method != "BLENDED"
 
 
 def test_normal_render_mode_keeps_shared_materials(game, blender):
@@ -362,3 +439,91 @@ def test_normal_render_mode_keeps_shared_materials(game, blender):
     blender.ops.goldimporter.bsp(filepath=game.map_path)
     door, _material = _door_material(blender)
     assert door.material_slots[0].link == "DATA"
+
+
+# --------------------------------------------------------------------------- an editor's look
+
+
+EDITOR_FGD = FGD + """
+@PointClass base(Targetname) flags(Angle) color(0 255 0) = info_arrow : "Faces somewhere" []
+@PointClass iconsprite("sprites/packed.spr") = info_packed : "Icon from an archive" []
+"""
+
+
+def _pak(files: dict[str, bytes]) -> bytes:
+    import struct
+
+    body = b""
+    entries = b""
+    for name, data in files.items():
+        entries += name.encode().ljust(56, b"\0") + struct.pack("<ii", 12 + len(body), len(data))
+        body += data
+    return b"PACK" + struct.pack("<ii", 12 + len(body), len(entries)) + body + entries
+
+
+@pytest.fixture
+def editor_game(fgd_game):
+    """An editor's FGD, its sprites.pak in the folder above (as editors keep them)."""
+    mod = os.path.dirname(fgd_game.maps)
+    with open(os.path.join(mod, "test.fgd"), "w") as file:
+        file.write(EDITOR_FGD)
+    palette = [(i, i, i) for i in range(256)]
+    spr = fx.build_spr(32, 16, bytes([200] * 512), palette, texture_format=3)
+    with open(os.path.join(os.path.dirname(mod), "sprites.pak"), "wb") as file:
+        file.write(_pak({"sprites/packed.spr": spr}))
+    entities = fx.make_entities(fx.WAD_PATH_KEY) + [
+        {"classname": "info_arrow", "origin": "0 0 0", "angles": "0 90 0"},
+        {"classname": "info_packed", "origin": "16 0 0", "rendercolor": "255 0 0"},
+        {"classname": "info_target", "origin": "32 0 0"},
+    ]
+    with open(fgd_game.map_path, "wb") as file:
+        file.write(fx.make_map(entities=entities))
+    return fgd_game
+
+
+def test_angled_classes_get_a_direction_arrow(editor_game, blender):
+    _import(blender, editor_game)
+    arrow = _entity(blender, "info_arrow")
+    assert len(arrow.material_slots) == 2
+    assert arrow.material_slots[1].material.name.startswith("entity 255 255 255")
+    xs = [v.co.x for v in arrow.data.vertices]
+    # 1.25 times the 16-unit box from its centre.
+    assert max(xs) == pytest.approx(20 * SCALE)
+    # Boxes without the helper have no arrow.
+    assert len(_entity(blender, "info_target").material_slots) == 1
+
+
+def test_boxes_are_shaded_by_face_direction(editor_game, blender):
+    _import(blender, editor_game)
+    material = _entity(blender, "info_arrow").material_slots[0].material
+    dot = next(n for n in material.node_tree.nodes if n.type == "VECT_MATH")
+    assert tuple(dot.inputs[1].default_value) == pytest.approx(tuple(c / 14**0.5 for c in (1, 2, 3)))
+
+
+def test_icon_from_an_editors_sprites_pak(editor_game, blender):
+    _import(blender, editor_game)
+    icon = _entity(blender, "info_packed")
+    assert icon.type == "MESH" and len(icon.data.vertices) == 4
+    xs = [v.co.x for v in icon.data.vertices]
+    # 16 units across its longer side, whatever its pixels.
+    assert max(xs) - min(xs) == pytest.approx(16 * SCALE)
+    tint = next(n for n in icon.material_slots[0].material.node_tree.nodes if n.type == "MIX")
+    assert tuple(tint.inputs[7].default_value)[:3] == pytest.approx((1, 0, 0))
+
+
+def test_model_in_a_render_mode_is_see_through(fgd_game, blender):
+    entities = fx.make_entities(fx.WAD_PATH_KEY) + [
+        {"classname": "item_crate", "origin": "8 8 8", "rendermode": "2", "renderamt": "10"},
+    ]
+    with open(fgd_game.map_path, "wb") as file:
+        file.write(fx.make_map(entities=entities))
+    _import(blender, fgd_game)
+    crate = _entity(blender, "item_crate")
+    material = crate.material_slots[0].material
+    assert crate.material_slots[0].link == "OBJECT"
+    assert material.surface_render_method == "BLENDED"
+    assert "goldimporter_mdl_key" not in material
+    shader = next(n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    alpha = shader.inputs["Alpha"]
+    value = alpha.links[0].from_node.inputs[1].default_value if alpha.is_linked else alpha.default_value
+    assert value == pytest.approx(51 / 255)

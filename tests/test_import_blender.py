@@ -307,8 +307,10 @@ def test_alpha_tested_material(game):
     bpy = _bpy()
     fence = bpy.data.materials["test/{fence"]
     shader = next(node for node in fence.node_tree.nodes if node.type == "BSDF_PRINCIPLED")
-    assert shader.inputs["Alpha"].is_linked
-    assert fence.surface_render_method == "DITHERED"
+    # On the world the see-through pixels show their colour, as editors and the game draw
+    # them; only entities in the colour, texture or solid render mode cut them out.
+    assert not shader.inputs["Alpha"].is_linked
+    assert fence["goldimporter_masked"]
     pixels = np.array(bpy.data.images["{fence"].pixels[:]).reshape(-1, 4)
     assert (pixels[:, 3] == 0).sum() == fx.FENCE_INDICES.count(255)
     assert not bpy.data.materials["test/FloorEmb"].node_tree.nodes["Principled BSDF"].inputs["Alpha"].is_linked

@@ -6,7 +6,9 @@ Pure Python: nothing here needs Blender.
 
 from __future__ import annotations
 
+import functools
 import os
+import struct
 
 from .textures import FALLBACK_MODS, _listdir_lower
 
@@ -63,4 +65,52 @@ def find_file(folders: list[str], relative: str) -> str | None:
         path = find_in(folder, relative)
         if path:
             return path
+    return None
+
+
+# A PAK archive: "PACK", the directory's offset and length, then 64-byte entries of a
+# 56-byte name and the file's offset and length (all little-endian).
+PAK_ENTRY = 64
+
+
+def read_pak(path: str) -> dict[str, bytes]:
+    """The files of a PAK archive by lower-case path; empty when it is not one."""
+    try:
+        stamp = os.stat(path)
+    except OSError:
+        return {}
+    return _read_pak(path, stamp.st_size, stamp.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=8)
+def _read_pak(path: str, _size: int, _mtime: int) -> dict[str, bytes]:
+    try:
+        with open(path, "rb") as file:
+            data = file.read()
+    except OSError:
+        return {}
+    if len(data) < 12 or data[:4] != b"PACK":
+        return {}
+    offset, length = struct.unpack_from("<ii", data, 4)
+    if offset < 12 or length < 0 or offset + length > len(data):
+        return {}
+    files = {}
+    for at in range(offset, offset + length - PAK_ENTRY + 1, PAK_ENTRY):
+        name = data[at : at + 56].split(b"\0", 1)[0].decode("latin-1").replace("\\", "/").lower()
+        start, size = struct.unpack_from("<ii", data, at + 56)
+        if name and 0 <= start and 0 <= size and start + size <= len(data):
+            files[name] = data[start : start + size]
+    return files
+
+
+def find_in_paks(folders: list[str], relative: str) -> tuple[str, bytes] | None:
+    """A file inside a .pak archive of ``folders`` (as editors keep their sprites.pak):
+    the archive's path and the file's bytes."""
+    wanted = relative.replace("\\", "/").lower().lstrip("/")
+    for folder in folders:
+        for name, path in sorted(_listdir_lower(folder).items()):
+            if name.endswith(".pak") and os.path.isfile(path):
+                data = read_pak(path).get(wanted)
+                if data is not None:
+                    return path, data
     return None

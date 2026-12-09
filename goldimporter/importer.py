@@ -25,6 +25,9 @@ from .wad import WadError, decode_miptex
 SKIPPED_TEXTURES = {"sky"}
 # Compiler tool textures: they live in zhlt.wad, which the game does not ship.
 TOOL_TEXTURES = {"aaatrigger", "clip", "origin", "null", "skip", "hint", "bevel", "solidhint", "bevelhint"}
+# Tool textures an editor's 3D view draws half see-through, by texture name (any entity).
+TRANSLUCENT_TEXTURES = {"aaatrigger", "clip", "origin", "hint", "skip", "bevel", "trigger"}
+TRANSLUCENT_ALPHA = 0.5
 LIGHT_CLASSES = {"light", "light_spot", "light_environment"}
 MISSING_COLOUR = (1.0, 0.0, 1.0, 1.0)
 
@@ -182,8 +185,14 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
         )
         if decals is not None:
             root.objects.link(decals)
+    # Classes whose definitions show their "model" sprite (sprite() helper).
+    sprite_classes = set()
+    if definitions is not None:
+        sprite_classes = {c.name for c in definitions.classes.values() if c.is_point and c.sprite == ""}
     if options.import_sprites and options.create_materials:
-        sprites = scenery.add_sprites(bsp, filepath, map_name, options, result.missing_files)
+        sprites = scenery.add_sprites(
+            bsp, filepath, map_name, options, result.missing_files, sprite_classes=sprite_classes
+        )
         if sprites:
             collection = bpy.data.collections.new(f"{map_name}_sprites")
             root.children.link(collection)
@@ -195,7 +204,16 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
     fgd_models = _fgd_models(bsp, definitions)
     if options.import_models:
         placed = models.add_map_models(
-            bsp.entities, filepath, options, root, result, _entity_angles, _vec3, fgd_models
+            bsp.entities,
+            filepath,
+            options,
+            root,
+            result,
+            _entity_angles,
+            _vec3,
+            fgd_models,
+            _fgd_sequences(bsp, definitions),
+            apply_model_render,
         )
 
     # Point entities without a model show their class's icon sprite, as in an editor.
@@ -225,7 +243,11 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
         # Decals and sprites imported as objects of their own get no empty.
         if options.create_materials and (
             (options.import_decals and classname == "infodecal")
-            or (options.import_sprites and classname in scenery.SPRITE_CLASSES)
+            or (
+                options.import_sprites
+                and classname in scenery.SPRITE_CLASSES | sprite_classes
+                and entity.get("model", "").lower().endswith(".spr")
+            )
         ):
             continue
         # Entities shown by their model get no empty either.
@@ -322,72 +344,82 @@ def _fgd_models(bsp: Bsp, definitions: Fgd | None) -> dict[int, str]:
 
 # Render modes (the "rendermode" key): 0 normal, 1 colour, 2 texture, 3 glow, 4 solid, 5 additive.
 RENDER_COLOUR, RENDER_TEXTURE, RENDER_GLOW, RENDER_SOLID, RENDER_ADDITIVE = 1, 2, 3, 4, 5
-# A brush entity drawn at amount 0 is invisible in the game; it is kept faintly visible here,
-# so it can be found and selected.
-MIN_RENDER_AMOUNT = 0.15
+# Editors never draw a see-through entity fainter than this, so one at amount 0 can be found.
+MIN_RENDER_AMOUNT = 0.2
 
 
-def apply_render_mode(obj: bpy.types.Object, entity: dict[str, str], definitions: Fgd | None) -> None:
-    """Draw a brush entity with its render mode and amount, as the game does (see-through, additive)."""
+def render_amount(entity: dict[str, str]) -> float:
+    """renderamt as 0-1, 255 when absent, never below MIN_RENDER_AMOUNT."""
+    try:
+        amount = float(entity.get("renderamt", "255"))
+    except ValueError:
+        amount = 255.0
+    if amount != amount:  # NaN
+        amount = 255.0
+    return max(min(max(amount, 0.0), 255.0) / 255.0, MIN_RENDER_AMOUNT)
+
+
+def apply_render_mode(obj: bpy.types.Object, entity: dict[str, str], definitions: Fgd | None = None) -> None:
+    """Draw an entity with its render mode and amount, as an editor's 3D view does.
+
+    Colour (1) and texture (2) blend by the amount; glow (3) and additive (5) add to what
+    lies behind; solid (4) stays opaque (faint at amount 0). Colour, texture and solid cut
+    out the see-through pixels of "{" textures. rendercolor does not tint textures.
+    """
     from .entities import finite_int
 
     mode = finite_int(entity.get("rendermode", "0"))
-    if mode not in (RENDER_COLOUR, RENDER_TEXTURE, RENDER_GLOW, RENDER_ADDITIVE):
+    if mode not in (RENDER_COLOUR, RENDER_TEXTURE, RENDER_GLOW, RENDER_SOLID, RENDER_ADDITIVE):
         return
-    try:
-        amount = min(max(float(entity.get("renderamt", "255")), 0.0), 255.0) / 255.0
-    except ValueError:
-        amount = 1.0
-    amount = max(amount, MIN_RENDER_AMOUNT)
-    colour = _vec3(entity.get("rendercolor", "255 255 255"), (255.0, 255.0, 255.0))
-    rgba = (*(min(max(c, 0.0), 255.0) / 255.0 for c in colour), 1.0)
+    amount = render_amount(entity)
+    if mode == RENDER_SOLID:
+        amount = MIN_RENDER_AMOUNT if entity.get("renderamt", "255").strip() in ("0", "0.0") else 1.0
     for slot in obj.material_slots:
         if slot.material is None:
             continue
-        key = f"{slot.material.name}|{mode}|{amount:.3f}|{rgba}"
+        key = f"{slot.material.name}|{mode}|{amount:.3f}"
         material = next((m for m in bpy.data.materials if m.get("goldimporter_render") == key), None)
         if material is None:
-            material = _render_material(slot.material, mode, amount, rgba)
+            material = _render_material(slot.material, mode, amount)
             material["goldimporter_render"] = key
         slot.link = "OBJECT"
         slot.material = material
 
 
-def _render_material(base: bpy.types.Material, mode: int, amount: float, rgba) -> bpy.types.Material:
+def _render_material(base: bpy.types.Material, mode: int, amount: float) -> bpy.types.Material:
     material = base.copy()
     material.name = f"{base.name} (render {mode})"
+    # The copy must never be found again as the model's shared material.
+    if "goldimporter_mdl_key" in material:
+        del material["goldimporter_mdl_key"]
     tree = material.node_tree
     shader = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
     output = next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
     if shader is None or output is None:
         return material
-    material.surface_render_method = "BLENDED"
     material.use_backface_culling = True
+    alpha = shader.inputs["Alpha"]
+    texture = tree.nodes.get("Texture")
+    masked = texture is not None and base.get("goldimporter_masked")
+    if masked and mode in (RENDER_COLOUR, RENDER_TEXTURE, RENDER_SOLID):
+        tree.links.new(texture.outputs["Alpha"], alpha)
 
-    def colour_source():
-        """What the surface shows: the emission colour (lightmapped) or the base colour."""
-        for name in ("Emission Color", "Base Color"):
-            socket = shader.inputs[name]
-            if socket.is_linked:
-                return socket.links[0].from_socket
-        return None
-
-    if mode == RENDER_COLOUR:
-        for link in list(shader.inputs["Emission Color"].links) + list(shader.inputs["Base Color"].links):
-            tree.links.remove(link)
-        shader.inputs["Base Color"].default_value = (0.0, 0.0, 0.0, 1.0)
-        shader.inputs["Emission Color"].default_value = rgba
-        shader.inputs["Emission Strength"].default_value = 1.0
-    if mode == RENDER_ADDITIVE:
+    if mode in (RENDER_GLOW, RENDER_ADDITIVE):
         # Added to what lies behind: shown as emission over a transparent surface.
-        source = colour_source()
+        material.surface_render_method = "BLENDED"
+        source = None
+        for name in ("Emission Color", "Base Color"):
+            if shader.inputs[name].is_linked:
+                source = shader.inputs[name].links[0].from_socket
+                break
         if source is not None and not shader.inputs["Emission Color"].is_linked:
             tree.links.new(source, shader.inputs["Emission Color"])
             shader.inputs["Emission Strength"].default_value = 1.0
         for link in list(shader.inputs["Base Color"].links):
             tree.links.remove(link)
         shader.inputs["Base Color"].default_value = (0.0, 0.0, 0.0, 1.0)
-        shader.inputs["Emission Strength"].default_value *= amount
+        shader.inputs["Emission Strength"].default_value *= amount * alpha.default_value
+        alpha.default_value = 1.0
         transparent = tree.nodes.new("ShaderNodeBsdfTransparent")
         transparent.location = (shader.location.x, shader.location.y - 300)
         add = tree.nodes.new("ShaderNodeAddShader")
@@ -396,18 +428,56 @@ def _render_material(base: bpy.types.Material, mode: int, amount: float, rgba) -
         tree.links.new(shader.outputs["BSDF"], add.inputs[1])
         tree.links.new(add.outputs["Shader"], output.inputs["Surface"])
         return material
-    # Colour, texture and glow: see-through by the amount, times any alpha the texture has.
-    alpha = shader.inputs["Alpha"]
+
+    if mode == RENDER_SOLID and amount >= 1.0:
+        # Opaque, with the see-through pixels cut out.
+        if masked:
+            material.surface_render_method = "DITHERED"
+        return material
+    # See-through by the amount, times any alpha the texture or face has.
+    material.surface_render_method = "BLENDED"
     if alpha.is_linked:
         multiply = tree.nodes.new("ShaderNodeMath")
         multiply.operation = "MULTIPLY"
         multiply.location = (shader.location.x - 200, shader.location.y - 400)
         tree.links.new(alpha.links[0].from_socket, multiply.inputs[0])
-        multiply.inputs[1].default_value = amount
+        multiply.inputs[1].default_value = amount * alpha.default_value
         tree.links.new(multiply.outputs["Value"], alpha)
     else:
-        alpha.default_value = amount
+        alpha.default_value *= amount
     return material
+
+
+def _fgd_sequences(bsp: Bsp, definitions: Fgd | None) -> dict[int, int]:
+    """The sequence each entity's class definition shows its model in (sequence() helper)."""
+    if definitions is None:
+        return {}
+    found = {}
+    for entity in bsp.entities:
+        entity_class = definitions.get(entity.get("classname", ""))
+        if entity_class is not None and entity_class.sequence is not None:
+            found[id(entity)] = entity_class.sequence
+    return found
+
+
+def apply_model_render(obj: bpy.types.Object, entity: dict[str, str]) -> None:
+    """A model in any render mode but normal is drawn see-through by its amount
+    (never below MIN_RENDER_AMOUNT), its masked textures cut out; rendercolor does not tint."""
+    from .entities import finite_int
+
+    if finite_int(entity.get("rendermode", "0")) == 0:
+        return
+    amount = render_amount(entity)
+    for slot in obj.material_slots:
+        if slot.material is None:
+            continue
+        key = f"{slot.material.name}|model|{amount:.3f}"
+        material = next((m for m in bpy.data.materials if m.get("goldimporter_render") == key), None)
+        if material is None:
+            material = _render_material(slot.material, RENDER_TEXTURE, amount)
+            material["goldimporter_render"] = key
+        slot.link = "OBJECT"
+        slot.material = material
 
 
 def _fgd_icons(bsp: Bsp, definitions: Fgd, skip: set[int]) -> dict[int, str]:
@@ -430,41 +500,109 @@ DEFAULT_ENTITY_COLOUR = (220, 30, 220)
 DEFAULT_ENTITY_SIZE = ((-8.0, -8.0, -8.0), (8.0, 8.0, 8.0))
 
 
-def entity_box_mesh(size, scale: float) -> bpy.types.Mesh:
-    """A box mesh spanning an entity class's size, shared by every entity of that size."""
+def entity_box_mesh(size, scale: float, arrow: bool = False) -> bpy.types.Mesh:
+    """A box mesh spanning an entity class's size, shared by every entity of that size.
+
+    With ``arrow``, a white arrow (the second material slot) points from the box's centre
+    along +X, the entity's forward direction: 1.25 times the box's width long, its head a
+    quarter of the width, upright.
+    """
     low, high = size
-    key = f"{tuple(low)}{tuple(high)}@{scale:g}"
+    key = f"{tuple(low)}{tuple(high)}@{scale:g}{'>' if arrow else ''}"
     for mesh in bpy.data.meshes:
         if mesh.get("goldimporter_box") == key:
             return mesh
     (x0, y0, z0), (x1, y1, z1) = (tuple(c * scale for c in low), tuple(c * scale for c in high))
     corners = [(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
     faces = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]
+    arrow_faces = 0
+    if arrow:
+        cx, cy, cz = (x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2
+        width = x1 - x0
+        length, head, thick = 1.25 * width, 0.25 * width, ARROW_THICKNESS * scale
+        tip = cx + length
+        neck = tip - head
+        first = len(corners)
+        # The shaft: a thin bar from the centre to the head's base.
+        corners += [(x, cy + dy, cz + dz) for x in (cx, neck) for dy in (-thick, thick) for dz in (-thick, thick)]
+        shaft = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]
+        faces += [[first + i for i in face] for face in shaft]
+        # The head: a triangle in the upright plane through the arrow, seen from both sides.
+        h = len(corners)
+        corners += [(neck, cy, cz - head / 2), (neck, cy, cz + head / 2), (tip, cy, cz)]
+        faces += [[h, h + 2, h + 1], [h, h + 1, h + 2]]
+        arrow_faces = len(shaft) + 2
     mesh = bpy.data.meshes.new("entity_box")
     mesh.from_pydata(corners, [], faces)
+    mesh.materials.append(None)
+    if arrow:
+        mesh.materials.append(None)
+        indices = [0] * 6 + [1] * arrow_faces
+        mesh.polygons.foreach_set("material_index", indices)
     mesh.update()
     mesh["goldimporter_box"] = key
     return mesh
 
 
-def entity_box_material(colour) -> bpy.types.Material:
-    """A flat material in an entity class's colour, shared by every class of that colour."""
-    key = "entity_box:{},{},{}".format(*colour)
+# The arrow's shaft is this many units from its axis.
+ARROW_THICKNESS = 0.5
+ARROW_COLOUR = (255, 255, 255)
+
+
+def entity_box_material(colour, shaded: bool = True) -> bpy.types.Material:
+    """A flat material in an entity class's colour, shared by every class of that colour.
+
+    Shaded as an editor's 3D view shades boxes: by face direction, min(1, 0.8 + 0.5 n.L)
+    with L = (1, 2, 3) normalised; floors full, ceilings darkest.
+    """
+    key = "entity_box:{},{},{}".format(*colour) + ("" if shaded else ":flat")
     for material in bpy.data.materials:
         if material.get("goldimporter_box") == key:
             return material
     rgba = (*(c / 255.0 for c in colour), 1.0)
-    material = bpy.data.materials.new(f"entity {colour[0]} {colour[1]} {colour[2]}")
+    material = bpy.data.materials.new(f"entity {colour[0]} {colour[1]} {colour[2]}" + ("" if shaded else " flat"))
     material.diffuse_color = rgba
     tree = material.node_tree
     tree.nodes.clear()
     output = tree.nodes.new("ShaderNodeOutputMaterial")
+    output.location = (300, 0)
     emission = tree.nodes.new("ShaderNodeEmission")
     emission.inputs["Color"].default_value = rgba
-    emission.location = (-250, 0)
+    emission.location = (100, 0)
     tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    if shaded:
+        geometry = tree.nodes.new("ShaderNodeNewGeometry")
+        geometry.location = (-900, 0)
+        dot = tree.nodes.new("ShaderNodeVectorMath")
+        dot.operation = "DOT_PRODUCT"
+        dot.location = (-700, 0)
+        dot.inputs[1].default_value = tuple(c / 14**0.5 for c in SHADE_LIGHT)
+        tree.links.new(geometry.outputs["Normal"], dot.inputs[0])
+        shade = tree.nodes.new("ShaderNodeMath")
+        shade.operation = "MULTIPLY_ADD"
+        shade.location = (-500, 0)
+        shade.inputs[1].default_value = 0.5
+        shade.inputs[2].default_value = 0.8
+        tree.links.new(dot.outputs["Value"], shade.inputs[0])
+        clamp = tree.nodes.new("ShaderNodeMath")
+        clamp.operation = "MINIMUM"
+        clamp.location = (-300, 0)
+        clamp.inputs[1].default_value = 1.0
+        tree.links.new(shade.outputs["Value"], clamp.inputs[0])
+        tint = tree.nodes.new("ShaderNodeMix")
+        tint.data_type = "RGBA"
+        tint.blend_type = "MULTIPLY"
+        tint.location = (-100, 0)
+        tint.inputs["Factor"].default_value = 1.0
+        tint.inputs[6].default_value = rgba
+        tree.links.new(clamp.outputs["Value"], tint.inputs[7])
+        tree.links.new(tint.outputs[2], emission.inputs["Color"])
     material["goldimporter_box"] = key
     return material
+
+
+# The direction faces are shaded against (not normalised), as editors shade boxes.
+SHADE_LIGHT = (1.0, 2.0, 3.0)
 
 
 def show_definition(obj: bpy.types.Object, entity_class, scale: float) -> None:
@@ -484,13 +622,15 @@ def _entity_add(entity: dict[str, str], scale: float, definitions: Fgd | None = 
     entity_class = definitions.get(entity["classname"]) if definitions is not None else None
     size = entity_class.size if entity_class is not None and entity_class.size else DEFAULT_ENTITY_SIZE
     colour = entity_class.color if entity_class is not None and entity_class.color else DEFAULT_ENTITY_COLOUR
-    mesh = entity_box_mesh(size, scale)
+    arrow = entity_class is not None and entity_class.has_direction
+    mesh = entity_box_mesh(size, scale, arrow)
     obj = bpy.data.objects.new(entity["classname"], mesh)
-    if not mesh.materials:
-        mesh.materials.append(None)
     # The colour goes on the object's slot, so one box mesh serves every colour.
     obj.material_slots[0].link = "OBJECT"
     obj.material_slots[0].material = entity_box_material(colour)
+    if arrow:
+        obj.material_slots[1].link = "OBJECT"
+        obj.material_slots[1].material = entity_box_material(ARROW_COLOUR, shaded=False)
     obj.color = (*(c / 255.0 for c in colour), 1.0)
     obj.location = Vector(_vec3(entity["origin"])) * scale
     pitch, yaw, roll = _entity_angles(entity)
@@ -713,6 +853,7 @@ def _new_material(
         colour = None
     else:
         texture = tree.nodes.new("ShaderNodeTexImage")
+        texture.name = "Texture"
         texture.location = (-650, 150)
         texture.image = image
         texture.interpolation = "Closest"
@@ -745,9 +886,12 @@ def _new_material(
         tree.links.new(colour, shader.inputs["Base Color"])
 
     if image is not None and texture_name.startswith("{"):
-        # Alpha-tested ("masked") textures: palette index 255 is see-through.
-        tree.links.new(texture.outputs["Alpha"], shader.inputs["Alpha"])
-        material.surface_render_method = "DITHERED"
+        # Masked textures: palette index 255 is see-through, but only on entities whose
+        # render mode cuts it out (colour, texture, solid); elsewhere the pixel shows.
+        material["goldimporter_masked"] = True
+    if texture_name.lower() in TRANSLUCENT_TEXTURES:
+        material.surface_render_method = "BLENDED"
+        shader.inputs["Alpha"].default_value = TRANSLUCENT_ALPHA
     return material
 
 

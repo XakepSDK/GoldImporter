@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 from dataclasses import dataclass, field
@@ -59,12 +60,17 @@ class ModelLibrary:
             self._studios[key] = mdl.read_mdl(path)
         return self._studios[key]
 
-    def mesh(self, path: str, body: int = 0, skin: int = 0) -> bpy.types.Mesh:
+    def mesh(self, path: str, body: int = 0, skin: int = 0, sequence: int | None = None) -> bpy.types.Mesh:
+        """The model's mesh; ``sequence`` overrides the options' sequence (0 when invalid)."""
         studio = self.studio(path)
+        options = self.options
+        if sequence is not None and options.pose == "SEQUENCE":
+            sequence = sequence if 0 <= sequence < len(studio.sequences) else 0
+            options = dataclasses.replace(options, sequence=sequence)
         choice = tuple(part.model_index(body) for part in studio.bodyparts)
         families = studio.skins.shape[0] if studio.skins.size else 1
         skin = skin if 0 <= skin < families else 0
-        key = _mesh_key(studio, choice, skin, self.options)
+        key = _mesh_key(studio, choice, skin, options)
         for mesh in bpy.data.meshes:
             if mesh.get("goldimporter_mdl_key") == key:
                 return mesh
@@ -73,7 +79,9 @@ class ModelLibrary:
             name += "_body" + "-".join(str(c) for c in choice)
         if skin:
             name += f"_skin{skin}"
-        mesh = build_mesh(studio, name, body, skin, self.options)
+        if options.pose == "SEQUENCE" and options.sequence:
+            name += f"_seq{options.sequence}"
+        mesh = build_mesh(studio, name, body, skin, options)
         mesh["goldimporter_mdl_key"] = key
         return mesh
 
@@ -211,6 +219,7 @@ def _material(studio: mdl.StudioModel, texture: mdl.Texture | None, images: dict
         return material
 
     node = tree.nodes.new("ShaderNodeTexImage")
+    node.name = "Texture"
     node.location = (-400, 100)
     node.image = image
     node.interpolation = "Closest"
@@ -239,8 +248,10 @@ def place(obj: bpy.types.Object, origin, angles, scale: float) -> None:
     obj.rotation_euler = Euler((radians(roll), radians(pitch), radians(yaw)), "XYZ")
 
 
-def new_object(library: ModelLibrary, path: str, body: int = 0, skin: int = 0, name: str | None = None):
-    mesh = library.mesh(path, body, skin)
+def new_object(
+    library: ModelLibrary, path: str, body: int = 0, skin: int = 0, name: str | None = None, sequence: int | None = None
+):
+    mesh = library.mesh(path, body, skin, sequence)
     obj = bpy.data.objects.new(name or os.path.splitext(os.path.basename(path))[0], mesh)
     return obj
 
@@ -275,7 +286,18 @@ def _int(entity: dict[str, str], key: str) -> int:
     return finite_int(entity.get(key, "0"))
 
 
-def add_map_models(entities, map_path: str, options, root, result, angles_of, vec3, fallback_models=None) -> set[int]:
+def add_map_models(
+    entities,
+    map_path: str,
+    options,
+    root,
+    result,
+    angles_of,
+    vec3,
+    fallback_models=None,
+    sequences=None,
+    on_object=None,
+) -> set[int]:
     """The map importer's hook: models of the map's entities in a "<map>_models" collection.
 
     Returns the ids of the entity dicts placed, which then need no empty.
@@ -288,6 +310,8 @@ def add_map_models(entities, map_path: str, options, root, result, angles_of, ve
         vec3,
         options.texture_folders,
         fallback_models,
+        sequences,
+        on_object,
     )
     result.missing_models = found.missing_models + found.bad_models
     if found.objects:
@@ -307,12 +331,16 @@ def import_entity_models(
     vec3,
     extra_folders: list[str] = (),
     fallback_models: dict[int, str] | None = None,
+    sequences: dict[int, int] | None = None,
+    on_object=None,
 ) -> ModelImport:
     """An object for each point entity whose "model" key names a .mdl file.
 
     ``angles_of`` and ``vec3`` read an entity's angles and origin as the map importer does.
     ``fallback_models`` gives, by id of the entity dict, the model of entities without a
-    "model" key (from the game's entity definitions).
+    "model" key (from the game's entity definitions), and ``sequences`` the sequence
+    their definitions show; an entity's own "sequence" key wins. ``on_object(obj, entity)``
+    is called for each object made.
     """
     result = ModelImport()
     folders = search_folders(map_path, extra_folders)
@@ -334,7 +362,10 @@ def import_entity_models(
                 result.missing_models.append(model)
             continue
         try:
-            obj = new_object(library, path, _int(entity, "body"), _int(entity, "skin"))
+            sequence = (sequences or {}).get(id(entity))
+            if "sequence" in entity:
+                sequence = _int(entity, "sequence")
+            obj = new_object(library, path, _int(entity, "body"), _int(entity, "skin"), sequence=sequence)
         except (OSError, mdl.MdlError) as error:
             if str(error) not in result.bad_models:
                 result.bad_models.append(str(error))
@@ -342,6 +373,8 @@ def import_entity_models(
             continue
         place(obj, vec3(entity["origin"]), angles_of(entity), options.scale)
         set_entity_keys(obj, entity)
+        if on_object is not None:
+            on_object(obj, entity)
         result.objects.append(obj)
         result.entities.append(entity)
     return result

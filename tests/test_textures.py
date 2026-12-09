@@ -118,3 +118,19 @@ def test_extracted_images_in_the_extra_folder(game, tmp_path):
     found = textures.TextureResolver(parsed, game.map_path, [str(extra)]).find(parsed.textures[fx.TEX_WADWALL])
     assert found.miptex is None
     assert found.image_path == str(extra / "WADWALL.PNG")
+
+
+def test_read_pak_and_find_in_paks(tmp_path):
+    import struct
+
+    from goldimporter.gamefiles import find_in_paks, read_pak
+
+    data = b"hello"
+    entry = b"Sprites\\Light.spr".ljust(56, b"\0") + struct.pack("<ii", 12, len(data))
+    pak = b"PACK" + struct.pack("<ii", 12 + len(data), len(entry)) + data + entry
+    (tmp_path / "sprites.pak").write_bytes(pak)
+    assert read_pak(str(tmp_path / "sprites.pak")) == {"sprites/light.spr": b"hello"}
+    assert find_in_paks([str(tmp_path)], "sprites/LIGHT.spr") == (str(tmp_path / "sprites.pak"), b"hello")
+    assert find_in_paks([str(tmp_path)], "sprites/other.spr") is None
+    (tmp_path / "bad.pak").write_bytes(b"PACK" + struct.pack("<ii", 999, 64))
+    assert read_pak(str(tmp_path / "bad.pak")) == {}
