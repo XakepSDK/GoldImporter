@@ -306,7 +306,26 @@ def _add_camera(location, rotation=(0, 0, 0)):
     camera.location = location
     camera.rotation_euler = rotation
     bpy.context.scene.camera = camera
+    # In the viewport (as these tests evaluate) sprites face the 3D view: put it there too.
+    view = bpy.data.objects.get("GoldSrc View")
+    if view is not None:
+        view.location = location
+        view.rotation_euler = rotation
     return camera
+
+
+def test_sprites_face_the_3d_view_in_the_viewport(game):
+    _game(game, [_sprite("sprites/glow.spr", rendermode="5")])
+    _import(game)
+    bpy = _bpy()
+    sprite = bpy.data.objects["env_sprite"]
+    _add_camera((10, 3, 2), (radians(90), 0, radians(90)))
+    # The view moves above the sprite, looking down; the camera stays.
+    view = bpy.data.objects["GoldSrc View"]
+    view.location = (0, 0, 10)
+    view.rotation_euler = (0, 0, 0)
+    normal, _size = _evaluated_normal(sprite)
+    assert tuple(normal) == pytest.approx((0, 0, 1), abs=1e-5)
 
 
 def test_additive_sprite_faces_the_camera(game):

@@ -237,14 +237,6 @@ def test_add_entity_fills_in_defaults(fgd_game, blender):
     assert tuple(obj.color[:3]) == pytest.approx((1, 0, 0))
 
 
-def test_classname_search_offers_fgd_classes(fgd_game, blender):
-    from goldimporter import editor
-
-    _import(blender, fgd_game)
-    names = editor._classname_search(None, blender.context, "info")
-    assert "info_target" in names and "info_player_start" in names
-
-
 def test_set_toggle_and_default_keys(fgd_game, blender):
     _import(blender, fgd_game)
     crate = _entity(blender, "item_crate")
@@ -447,6 +439,7 @@ def test_normal_render_mode_keeps_shared_materials(game, blender):
 EDITOR_FGD = FGD + """
 @PointClass base(Targetname) flags(Angle) color(0 255 0) = info_arrow : "Faces somewhere" []
 @PointClass iconsprite("sprites/packed.spr") = info_packed : "Icon from an archive" []
+@PointClass iconsprite("sprites/packed.spr") = light : "Invisible light source" []
 """
 
 
@@ -571,3 +564,55 @@ def test_import_dialog_draws_without_errors(blender, tmp_path, folder):
         import_sky=True,
     )
     goldimporter.GOLDIMPORTER_OT_bsp.draw(operator, blender.context)
+
+
+def test_lights_show_their_icon(editor_game, blender):
+    _import(blender, editor_game)
+    lights = [o for o in blender.context.scene.objects if o.type == "LIGHT" and o.get("classname") == "light"]
+    assert lights
+    for light in lights:
+        icons = [c for c in light.children if c.type == "MESH"]
+        assert len(icons) == 1
+        icon = icons[0]
+        # The light is the entity; the icon carries no keys and is not picked by clicks.
+        assert "classname" not in icon and icon.hide_select
+        assert icon.modifiers and icon.modifiers[0].type == "NODES"
+
+
+def test_class_picker_lists_fgd_classes_with_descriptions(fgd_game, blender):
+    from goldimporter import editor
+
+    _import(blender, fgd_game)
+    items = editor.class_items(blender.context)
+    names = [i[0] for i in items]
+    assert "item_crate" in names and "func_wall" not in names
+    crate = next(i for i in items if i[0] == "item_crate")
+    assert "A crate you can break" in crate[1]
+    brushes = [i[0] for i in editor.class_items(blender.context, solid=True)]
+    assert "func_wall" in brushes and "item_crate" not in brushes
+
+
+def test_change_class_keeps_keys_and_restyles_the_box(fgd_game, blender):
+    _import(blender, fgd_game, import_models=False)
+    target = _entity(blender, "info_target")
+    blender.context.view_layer.objects.active = target
+    assert blender.ops.goldsrc.change_class(class_choice="item_crate") == {"FINISHED"}
+    assert target["classname"] == "item_crate" and target["targetname"] == "t1"
+    assert target["health"] == "20"  # the new class's defaults fill in what is missing
+    assert tuple(target.color[:3]) == pytest.approx((1, 0, 0))
+    assert target.name.startswith("item_crate")
+
+
+def test_add_entity_from_the_picker_is_a_box(fgd_game, blender):
+    _import(blender, fgd_game)
+    assert blender.ops.goldsrc.add_entity(class_choice="info_player_start") == {"FINISHED"}
+    obj = blender.context.active_object
+    assert obj["classname"] == "info_player_start" and obj.type == "MESH"
+    zs = [v.co.z for v in obj.data.vertices]
+    assert max(zs) - min(zs) == pytest.approx(72 * SCALE)
+
+
+def test_follow_view_without_a_window_does_nothing(blender):
+    from goldimporter import editor
+
+    assert editor.follow_view() > 0

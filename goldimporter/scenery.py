@@ -467,8 +467,32 @@ def _sprite_material(name: str, image: bpy.types.Image, look: str, tint, amount:
     return material
 
 
+# An empty that follows the 3D view (moved by the add-on while Blender runs): sprites face
+# it in the viewport, as billboards, and face the active camera in renders.
+VIEW_OBJECT = "GoldSrc View"
+
+
+def view_object() -> bpy.types.Object:
+    obj = bpy.data.objects.get(VIEW_OBJECT)
+    if obj is None:
+        obj = bpy.data.objects.new(VIEW_OBJECT, None)
+        obj.empty_display_size = 0.01
+        obj.hide_render = True
+        obj.hide_select = True
+    scene = bpy.context.scene
+    if scene is not None and obj.name not in scene.objects:
+        scene.collection.objects.link(obj)
+    for layer in scene.view_layers if scene is not None else ():
+        try:
+            obj.hide_set(True, view_layer=layer)
+        except RuntimeError:
+            pass
+    return obj
+
+
 def _facing_group(kind: str) -> bpy.types.NodeTree | None:
-    """Geometry nodes turning a sprite towards the active camera, as the engine does.
+    """Geometry nodes turning a sprite towards the 3D view (in the viewport) or the active
+    camera (in renders), as the engine turns it towards the player's eye.
 
     "PARALLEL": the sprite lies in the view plane. "FACING_UPRIGHT": it stays upright and
     turns about Z towards the camera. "PARALLEL_UPRIGHT": upright, facing the way the
@@ -476,10 +500,14 @@ def _facing_group(kind: str) -> bpy.types.NodeTree | None:
     """
     name = f"GoldSrc sprite ({kind.lower().replace('_', ' ')})"
     group = bpy.data.node_groups.get(name)
-    if group is not None and group.get("goldimporter_sprite") == kind:
+    version = f"{kind}:view"
+    if group is not None and group.get("goldimporter_sprite") == version:
+        view_object()
         return group
+    if group is not None:
+        group.name += " (old)"
     group = bpy.data.node_groups.new(name, "GeometryNodeTree")
-    group["goldimporter_sprite"] = kind
+    group["goldimporter_sprite"] = version
     try:
         nodes, links = group.nodes, group.links
         group.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
@@ -487,9 +515,15 @@ def _facing_group(kind: str) -> bpy.types.NodeTree | None:
         group_in = nodes.new("NodeGroupInput")
         group_out = nodes.new("NodeGroupOutput")
         camera = nodes.new("GeometryNodeInputActiveCamera")
+        is_viewport = nodes.new("GeometryNodeIsViewport")
+        eye = nodes.new("GeometryNodeSwitch")
+        eye.input_type = "OBJECT"
+        eye.inputs["True"].default_value = view_object()
+        links.new(is_viewport.outputs[0], eye.inputs["Switch"])
+        links.new(camera.outputs[0], eye.inputs["False"])
         info = nodes.new("GeometryNodeObjectInfo")
-        info.transform_space = "RELATIVE"  # the camera seen from the sprite object
-        links.new(camera.outputs[0], info.inputs["Object"])
+        info.transform_space = "RELATIVE"  # the eye seen from the sprite object
+        links.new(eye.outputs[0], info.inputs["Object"])
         transform = nodes.new("GeometryNodeTransform")
         links.new(group_in.outputs[0], transform.inputs["Geometry"])
         links.new(transform.outputs[0], group_out.inputs[0])

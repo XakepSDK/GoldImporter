@@ -225,20 +225,22 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
 
     # Point entities without a model show their class's icon sprite, as in an editor.
     icon_objects = []
-    if options.import_point_entities and options.create_materials and definitions is not None:
+    # Icon sprites come with editors, not games: a missing one is not worth a warning.
+    # Editors keep them beside their FGDs.
+    icon_folders = list(editor_folders)
+    for path in fgd_files:
+        folder = os.path.dirname(path)
+        icon_folders += [f for f in (folder, os.path.dirname(folder)) if f not in icon_folders]
+    show_icons = options.import_point_entities and options.create_materials and definitions is not None
+    if show_icons:
         icons = _fgd_icons(bsp, definitions, placed | set(fgd_models))
         if icons:
             built: set[int] = set()
-            # Icon sprites come with editors, not games: a missing one is not worth a warning.
-            # Editors keep them beside their FGDs.
-            icon_folders = list(editor_folders)
-            for path in fgd_files:
-                folder = os.path.dirname(path)
-                icon_folders += [f for f in (folder, os.path.dirname(folder)) if f not in icon_folders]
             icon_objects = scenery.add_sprites(bsp, filepath, map_name, options, [], icons, built, icon_folders)
             placed |= built
 
     lights = []
+    light_entities = []
     points = []
     targets = {e["targetname"]: e for e in bsp.entities if "targetname" in e and "origin" in e}
     for entity in bsp.entities:
@@ -261,6 +263,7 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
         if classname in LIGHT_CLASSES:
             if options.import_lights:
                 lights.append(_light_add(entity, options, targets))
+                light_entities.append(entity)
         elif options.import_point_entities:
             points.append(_entity_add(entity, options.scale, definitions))
     points = icon_objects + points
@@ -271,6 +274,12 @@ def import_bsp(context, filepath: str, options: ImportOptions) -> ImportResult:
         for obj in lights:
             collection.objects.link(obj)
         result.lights = len(lights)
+        if show_icons:
+            icons = _light_icons(
+                bsp, filepath, map_name, options, definitions, light_entities, lights, icon_folders
+            )
+            for icon in icons:
+                collection.objects.link(icon)
     if points:
         collection = bpy.data.collections.new(f"{map_name}_entities")
         root.children.link(collection)
@@ -499,6 +508,32 @@ def apply_model_render(obj: bpy.types.Object, entity: dict[str, str]) -> None:
         slot.material = material
 
 
+def _light_icons(bsp, filepath, map_name, options, definitions, entities, lights, folders) -> list:
+    """Icon sprites for lights, as editors show them, tinted by their colour: each a child of
+    its Blender light, carrying no keys of its own (the light is the entity)."""
+    icons = {}
+    for entity in entities:
+        entity_class = definitions.get(entity.get("classname", ""))
+        if entity_class is not None and entity_class.iconsprite:
+            icons[id(entity)] = entity_class.iconsprite
+    if not icons:
+        return []
+    built: set[int] = set()
+    objects = scenery.add_sprites(bsp, filepath, map_name, options, [], icons, built, folders)
+    light_of = {id(e): light for e, light in zip(entities, lights, strict=True)}
+    owners = [light_of[id(e)] for e in bsp.entities if id(e) in built]
+    for icon, light in zip(objects, owners, strict=True):
+        for key in list(icon.keys()):
+            del icon[key]
+        icon.name = f"{light.name} icon"
+        icon.parent = light
+        icon.location = (0.0, 0.0, 0.0)
+        icon.rotation_euler = (0.0, 0.0, 0.0)
+        # Clicking the icon would select it, not the light: the light's own handle selects.
+        icon.hide_select = True
+    return objects
+
+
 def _fgd_icons(bsp: Bsp, definitions: Fgd, skip: set[int]) -> dict[int, str]:
     """Icon sprites of point entities whose class has one, by id of the entity dict."""
     icons = {}
@@ -636,14 +671,13 @@ def show_definition(obj: bpy.types.Object, entity_class, scale: float) -> None:
         obj.color = (*(c / 255.0 for c in entity_class.color), 1.0)
 
 
-def _entity_add(entity: dict[str, str], scale: float, definitions: Fgd | None = None) -> bpy.types.Object:
-    """A point entity as editors draw one without a model: a box of its class's size and colour."""
-    entity_class = definitions.get(entity["classname"]) if definitions is not None else None
+def style_point_entity(obj: bpy.types.Object, entity_class, scale: float) -> None:
+    """Make a mesh object look as editors draw a point entity of ``entity_class`` (None for
+    an unknown class): a box of its size and colour, with an arrow when it has a direction."""
     size = entity_class.size if entity_class is not None and entity_class.size else DEFAULT_ENTITY_SIZE
     colour = entity_class.color if entity_class is not None and entity_class.color else DEFAULT_ENTITY_COLOUR
     arrow = entity_class is not None and entity_class.has_direction
-    mesh = entity_box_mesh(size, scale, arrow)
-    obj = bpy.data.objects.new(entity["classname"], mesh)
+    obj.data = entity_box_mesh(size, scale, arrow)
     # The colour goes on the object's slot, so one box mesh serves every colour.
     obj.material_slots[0].link = "OBJECT"
     obj.material_slots[0].material = entity_box_material(colour)
@@ -651,10 +685,23 @@ def _entity_add(entity: dict[str, str], scale: float, definitions: Fgd | None = 
         obj.material_slots[1].link = "OBJECT"
         obj.material_slots[1].material = entity_box_material(ARROW_COLOUR, shaded=False)
     obj.color = (*(c / 255.0 for c in colour), 1.0)
+
+
+def new_point_entity(classname: str, entity_class, scale: float) -> bpy.types.Object:
+    """A new object for a point entity drawn as editors draw one without a model."""
+    obj = bpy.data.objects.new(classname, entity_box_mesh(DEFAULT_ENTITY_SIZE, scale))
+    style_point_entity(obj, entity_class, scale)
+    obj.show_name = True
+    return obj
+
+
+def _entity_add(entity: dict[str, str], scale: float, definitions: Fgd | None = None) -> bpy.types.Object:
+    """A point entity as editors draw one without a model: a box of its class's size and colour."""
+    entity_class = definitions.get(entity["classname"]) if definitions is not None else None
+    obj = new_point_entity(entity["classname"], entity_class, scale)
     obj.location = Vector(_vec3(entity["origin"])) * scale
     pitch, yaw, roll = _entity_angles(entity)
     obj.rotation_euler = Euler((radians(roll), radians(pitch), radians(yaw)), "XYZ")
-    obj.show_name = True
     set_entity_keys(obj, entity)
     return obj
 
